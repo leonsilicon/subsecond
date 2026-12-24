@@ -1564,18 +1564,25 @@ impl AppServer {
         {
             return Some(Reach::Home);
         }
-        // Whether others see a private item depends on what the rest of the crate does with it.
+        // Whether others see an item depends on what the rest of the crate, and other crates, do with it.
+        let mut others = vec![];
         for (path, file) in &self.file_map {
-            if !paths.contains(&path)
-                && path.extension().is_some_and(|it| it == "rs")
-                && self.file_to_workspace_crate(path).as_deref() == Some(crate_name)
-            {
+            if paths.contains(&path) || path.extension().is_none_or(|it| it != "rs") {
+                continue;
+            }
+            if self.file_to_workspace_crate(path).as_deref() == Some(crate_name) {
                 let file = syn::parse_file(&file.contents).ok()?;
                 old.push(file.clone());
                 new.push(file);
+            } else {
+                others.push(file.most_recent.as_ref().unwrap_or(&file.contents));
             }
         }
-        Some(crate::reach(&old, &new))
+        Some(crate::reach(&old, &new, |name| {
+            others
+                .iter()
+                .any(|code| code.contains(name) && crate::words(code).any(|word| word == name))
+        }))
     }
 
     /// Map a changed file path to the workspace crate it belongs to.

@@ -39,19 +39,39 @@ pub(crate) fn only_bodies_differ(old: &syn::File, new: &syn::File) -> bool {
 }
 
 /// How far the edits between two versions of all of a crate's files reach.
-pub(crate) fn reach(old: &[syn::File], new: &[syn::File]) -> Reach {
-    let (mut old, new) = (visible(old), visible(new));
-    let mut added = false;
-    for (item, count) in new {
-        match old.remove(&item) {
-            Some(before) if before == count => {}
+///
+/// `used_elsewhere` tells whether any other crate's sources mention a name. A public function or constant that none
+/// does is as good as private.
+pub(crate) fn reach(
+    old: &[syn::File],
+    new: &[syn::File],
+    used_elsewhere: impl Fn(&str) -> bool,
+) -> Reach {
+    let (old, new) = (pieces(old), pieces(new));
+    let texts = |pieces: &[Piece]| pieces.iter().map(|it| it.tokens.clone()).collect();
+    let (old_texts, new_texts): (HashSet<String>, HashSet<String>) = (texts(&old), texts(&new));
+    let unused: HashSet<&str> = old
+        .iter()
+        .filter(|it| !new_texts.contains(&it.tokens))
+        .chain(new.iter().filter(|it| !old_texts.contains(&it.tokens)))
+        .filter(|it| it.public)
+        .filter_map(|it| it.name.as_deref())
+        .filter(|name| !used_elsewhere(name))
+        .collect();
+
+    let mut before = visible(&old, &unused);
+    // Nobody uses those yet.
+    let mut added = !unused.is_empty();
+    for (item, count) in visible(&new, &unused) {
+        match before.remove(item) {
+            Some(was) if was == count => {}
             Some(_) => return Reach::Interface,
             // A type that starts to need dropping is dropped by its dependents too.
-            None if words(&item).any(|word| word == "Drop") => return Reach::Interface,
+            None if words(item).any(|word| word == "Drop") => return Reach::Interface,
             None => added = true,
         }
     }
-    match (old.is_empty(), added) {
+    match (before.is_empty(), added) {
         (false, _) => Reach::Interface,
         (true, true) => Reach::Additions,
         (true, false) => Reach::Home,
@@ -61,13 +81,38 @@ pub(crate) fn reach(old: &[syn::File], new: &[syn::File]) -> Reach {
 /// A piece of a crate, without the function bodies that stay in it.
 struct Piece {
     tokens: String,
-    /// The names it goes by, if only the crate itself can use it. Other crates still have a copy of it when something
-    /// they can see mentions one of them, such as a private constant in a generic function.
-    private: Option<Vec<String>>,
+    /// What code has to call it to use it, for the pieces that only a name leads to.
+    name: Option<String>,
+    public: bool,
 }
 
 /// The pieces of a crate its dependents can see or hold a copy of, and how often each occurs.
-fn visible(files: &[syn::File]) -> HashMap<String, usize> {
+///
+/// A piece that only the crate itself can name counts once something visible mentions its name, such as a generic
+/// function that uses a private constant: dependents have a copy of that function, and so of the constant.
+fn visible<'a>(pieces: &'a [Piece], unused: &HashSet<&str>) -> HashMap<&'a str, usize> {
+    let (mut found, mut private): (Vec<&Piece>, Vec<&Piece>) = pieces.iter().partition(|it| {
+        it.name
+            .as_deref()
+            .is_none_or(|name| it.public && !unused.contains(name))
+    });
+    let mut seen = HashMap::new();
+    let mut mentioned = HashSet::new();
+    while !found.is_empty() {
+        for piece in found.drain(..) {
+            mentioned.extend(words(&piece.tokens));
+            *seen.entry(piece.tokens.as_str()).or_insert(0) += 1;
+        }
+        (found, private) = private.into_iter().partition(|it| {
+            it.name
+                .as_deref()
+                .is_some_and(|name| mentioned.contains(name))
+        });
+    }
+    seen
+}
+
+fn pieces(files: &[syn::File]) -> Vec<Piece> {
     let mut pieces = vec![];
     for file in files {
         let mut file = file.clone();
@@ -75,51 +120,31 @@ fn visible(files: &[syn::File]) -> HashMap<String, usize> {
         for attr in &file.attrs {
             pieces.push(Piece {
                 tokens: tokens(attr),
-                private: None,
+                name: None,
+                public: true,
             });
         }
         collect("", file.items, &mut pieces);
     }
-
-    let mut seen = HashMap::new();
-    let mut mentioned = HashSet::new();
-    let mut private = vec![];
-    let mut found = vec![];
-    for piece in pieces {
-        match piece.private {
-            None => found.push(piece.tokens),
-            Some(names) => private.push((names, piece.tokens)),
-        }
-    }
-    while !found.is_empty() {
-        for piece in found.drain(..) {
-            mentioned.extend(words(&piece).map(String::from));
-            *seen.entry(piece).or_insert(0) += 1;
-        }
-        private.retain(|(names, tokens)| {
-            let hidden = !names.iter().any(|name| mentioned.contains(name));
-            if !hidden {
-                found.push(tokens.clone());
-            }
-            hidden
-        });
-    }
-    seen
+    pieces
 }
 
 fn collect(path: &str, items: Vec<syn::Item>, pieces: &mut Vec<Piece>) {
     for item in items {
-        let private = match &item {
-            syn::Item::Fn(it) if hidden(&it.vis) && by_name(&it.attrs) => {
-                Some(vec![it.sig.ident.to_string()])
+        let (name, public) = match &item {
+            syn::Item::Fn(it) if by_name(&it.attrs) => (Some(&it.sig.ident), is_public(&it.vis)),
+            syn::Item::Const(it) if plain(&it.attrs) && it.ident != "_" => {
+                (Some(&it.ident), is_public(&it.vis))
             }
-            syn::Item::Const(it) if hidden(&it.vis) && plain(&it.attrs) && it.ident != "_" => {
-                Some(vec![it.ident.to_string()])
-            }
-            syn::Item::Use(it) if hidden(&it.vis) => imported(&it.tree),
-            _ => None,
+            _ => (None, true),
         };
+        let name = name.map(|it| it.to_string());
         match item {
+            syn::Item::Use(it) => {
+                let attrs: String = it.attrs.iter().map(tokens).collect();
+                let start = format!("{path}{attrs} {} use ", tokens(&it.vis));
+                imports(&start, None, &it.tree, is_public(&it.vis), pieces);
+            }
             syn::Item::Mod(it) if it.content.is_some() && plain(&it.attrs) => {
                 let path = format!("{path}{} mod {} :: ", tokens(&it.vis), it.ident);
                 collect(&path, it.content.unwrap().1, pieces);
@@ -129,34 +154,67 @@ fn collect(path: &str, items: Vec<syn::Item>, pieces: &mut Vec<Piece>) {
                 header.items.clear();
                 let header = format!("{path}{}", tokens(&header));
                 for item in it.items {
-                    let private = match &item {
+                    let (name, public) = match &item {
                         syn::ImplItem::Fn(method)
-                            if it.trait_.is_none()
-                                && hidden(&method.vis)
-                                && by_name(&method.attrs) =>
+                            if it.trait_.is_none() && by_name(&method.attrs) =>
                         {
-                            Some(vec![method.sig.ident.to_string()])
+                            (Some(method.sig.ident.to_string()), is_public(&method.vis))
                         }
-                        _ => None,
+                        _ => (None, true),
                     };
                     pieces.push(Piece {
                         tokens: format!("{header} {}", tokens(&item)),
-                        private,
+                        name,
+                        public,
                     });
                 }
                 if it.trait_.is_some() {
                     pieces.push(Piece {
                         tokens: header,
-                        private: None,
+                        name: None,
+                        public: true,
                     });
                 }
             }
             item => pieces.push(Piece {
                 tokens: format!("{path}{}", tokens(&item)),
-                private,
+                name,
+                public,
             }),
         }
     }
+}
+
+/// One piece for each name a `use` brings in.
+fn imports(
+    path: &str,
+    parent: Option<&syn::Ident>,
+    tree: &syn::UseTree,
+    public: bool,
+    pieces: &mut Vec<Piece>,
+) {
+    let name = match tree {
+        syn::UseTree::Path(it) => {
+            let path = format!("{path}{} :: ", it.ident);
+            return imports(&path, Some(&it.ident), &it.tree, public, pieces);
+        }
+        syn::UseTree::Group(it) => {
+            for tree in &it.items {
+                imports(path, parent, tree, public, pieces);
+            }
+            return;
+        }
+        syn::UseTree::Name(it) if it.ident == "self" => parent,
+        syn::UseTree::Name(it) => Some(&it.ident),
+        // A trait without a name still brings its methods in, and nobody knows what a glob brings in.
+        syn::UseTree::Rename(it) => Some(&it.rename).filter(|name| *name != "_"),
+        syn::UseTree::Glob(_) => None,
+    };
+    pieces.push(Piece {
+        tokens: format!("{path}{}", tokens(tree)),
+        name: name.map(|it| it.to_string()),
+        public,
+    });
 }
 
 fn tokens(it: &impl ToTokens) -> String {
@@ -164,14 +222,14 @@ fn tokens(it: &impl ToTokens) -> String {
 }
 
 /// The identifiers in some code, those inside its string literals included: `format!` reads names there.
-fn words(tokens: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words(tokens: &str) -> impl Iterator<Item = &str> {
     tokens
         .split(|it: char| !it.is_alphanumeric() && it != '_')
         .filter(|word| !word.is_empty())
 }
 
-fn hidden(vis: &syn::Visibility) -> bool {
-    !matches!(vis, syn::Visibility::Public(_))
+fn is_public(vis: &syn::Visibility) -> bool {
+    matches!(vis, syn::Visibility::Public(_))
 }
 
 /// Whether only calls by name reach the function.
@@ -188,30 +246,6 @@ fn plain_or_inline(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .all(|attr| attr.path().is_ident("inline") || plain(std::slice::from_ref(attr)))
-}
-
-/// The names a `use` brings in, or `None` when it doesn't say.
-fn imported(tree: &syn::UseTree) -> Option<Vec<String>> {
-    Some(match tree {
-        // `use a::b::{self}` brings in `b`: every segment counts as a name.
-        syn::UseTree::Path(it) => {
-            let mut names = imported(&it.tree)?;
-            names.push(it.ident.to_string());
-            names
-        }
-        syn::UseTree::Name(it) => vec![it.ident.to_string()],
-        // A trait without a name still brings its methods in.
-        syn::UseTree::Rename(it) if it.rename == "_" => return None,
-        syn::UseTree::Rename(it) => vec![it.rename.to_string()],
-        syn::UseTree::Group(it) => {
-            let mut names = vec![];
-            for tree in &it.items {
-                names.extend(imported(tree)?);
-            }
-            names
-        }
-        syn::UseTree::Glob(_) => return None,
-    })
 }
 
 struct Outline {
@@ -341,6 +375,7 @@ mod tests {
         reach(
             &[syn::parse_file(old).unwrap()],
             &[syn::parse_file(new).unwrap()],
+            |name| name != "unused",
         )
     }
 
@@ -387,6 +422,52 @@ mod tests {
             ),
         ] {
             assert_eq!(edit(old, new), Reach::Home, "{old}");
+        }
+    }
+
+    #[test]
+    fn public_code_nobody_mentions_is_as_good_as_private() {
+        for (old, new, reach) in [
+            (
+                "pub fn unused() { a() }",
+                "pub fn unused() { b() }",
+                Reach::Home,
+            ),
+            (
+                "pub fn unused() {}",
+                "pub fn unused(x: u8) {}",
+                Reach::Additions,
+            ),
+            (
+                "pub const unused: u8 = 1;",
+                "pub const unused: u8 = 2;",
+                Reach::Additions,
+            ),
+            (
+                "pub use a::{b, unused};",
+                "pub use a::{b};",
+                Reach::Additions,
+            ),
+            (
+                "impl A { pub fn unused() {} }",
+                "impl A {}",
+                Reach::Additions,
+            ),
+            ("pub use a::{b};", "pub use a::{b, c};", Reach::Additions),
+            ("pub use a::A;", "pub use b::A;", Reach::Interface),
+            ("use Tr as _;", "", Reach::Interface),
+            (
+                "pub struct unused(u8);",
+                "pub struct unused(u16);",
+                Reach::Interface,
+            ),
+            (
+                "#[inline] pub fn b() { unused(1) } pub fn unused(x: u8) {}",
+                "#[inline] pub fn b() { unused(1) } pub fn unused(x: u16) {}",
+                Reach::Interface,
+            ),
+        ] {
+            assert_eq!(edit(old, new), reach, "{old} -> {new}");
         }
     }
 
