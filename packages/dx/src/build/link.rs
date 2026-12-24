@@ -17,7 +17,7 @@
 use super::HotpatchModuleCache;
 use crate::{BuildArtifacts, BuildMode, WorkspaceRustcArgs};
 use crate::{BuildContext, Error, LinkerFlavor, Result, RustcArgs, Workspace};
-use crate::{BuildRequest, DX_RUSTC_WRAPPER_ENV_VAR};
+use crate::{BuildRequest, DX_RUSTC_WRAPPER_ENV_VAR, steady_out_dir};
 use anyhow::{Context, bail, ensure};
 use cargo_metadata::diagnostic::Diagnostic;
 use depinfo::RustcDepInfo;
@@ -137,6 +137,7 @@ impl BuildRequest {
             aslr_reference,
             workspace_rustc_args,
             modified_crates,
+            scope,
             cache,
             ..
         } = &ctx.mode
@@ -146,22 +147,95 @@ impl BuildRequest {
 
         tracing::debug!("Changed crates dag using {modified_crates:?}");
 
-        // Replay the rustcs for all modified workspace crates. This is not the final tip binary.
-        // Note that the final tip might include itself as a lib (lib.rs + main.rs) which gets covered here.
-        ctx.profile_phase("Workspace hotpatch replay");
-        let replayed_crates = self.workspace_hotpatch_replay_order(modified_crates)?;
-        tracing::debug!("replaying crates: {replayed_crates:?}");
-        for crate_name in &replayed_crates {
-            let rustc_args = workspace_rustc_args
-                .replay_args(crate_name)
-                .with_context(|| format!("Missing rustc args for replay: '{crate_name}'"))?;
-            self.compile_dep_crate(ctx, crate_name, rustc_args)
-                .await
-                .with_context(|| format!("Failed to replay workspace crate '{crate_name}'"))?;
-        }
+        let mut session = cache.session.lock().await;
+        let time_start = SystemTime::now();
 
-        // Recompile just the tip crate now
-        let mut artifacts = self.cargo_build(ctx).await?;
+        // Replay the rustcs of the crates this edit reaches. This is not the final tip binary.
+        // Note that the final tip might include itself as a lib (lib.rs + main.rs) which gets covered here.
+        //
+        // An edit that stays inside function bodies reaches one crate: its dependents call into it by symbol, so the
+        // patch links their objects as they are. The new objects go to a side folder, because the crate's own rlib
+        // must keep matching the hash its dependents were compiled against.
+        ctx.profile_phase("Workspace hotpatch replay");
+        let linked_crates = self.workspace_hotpatch_replay_order(modified_crates)?;
+        let isolated = |name: &String| {
+            self.isolates_bodies()
+                && workspace_rustc_args
+                    .replay_args(name)
+                    .is_some_and(is_incremental)
+        };
+        let tip_name = self.tip_package_name();
+        let mut reached = match self.is_wasm_or_wasi() {
+            true => modified_crates.clone(),
+            false => self.workspace_dependents_closure(
+                scope
+                    .interfaces
+                    .iter()
+                    .chain(scope.bodies.iter().filter(|name| !isolated(name))),
+            ),
+        };
+        // A crate compiled after another gained something may use it, so it needs the other's new metadata. That
+        // means compiling the other in place, along with whatever else was compiled against its old metadata.
+        let mut additions: HashSet<String> = &session.additions | &scope.additions;
+        loop {
+            let compiled = &reached | &scope.bodies;
+            let used = additions.iter().find(|name| {
+                let dependents = self.workspace_dependents_closure([*name].into_iter());
+                reached.contains(*name)
+                    || compiled
+                        .iter()
+                        .any(|it| it != *name && dependents.contains(it))
+            });
+            let Some(name) = used.cloned() else { break };
+            additions.remove(&name);
+            reached.extend(self.workspace_dependents_closure([&name].into_iter()));
+        }
+        let replayed_crates: Vec<String> = linked_crates
+            .iter()
+            .filter(|name| reached.contains(*name))
+            .cloned()
+            .collect();
+        let side_crates: Vec<String> = linked_crates
+            .iter()
+            .filter(|name| scope.bodies.contains(*name) && !reached.contains(*name))
+            .cloned()
+            .collect();
+        tracing::debug!("replaying crates: {replayed_crates:?}, on their own: {side_crates:?}");
+        self.replay_crates(ctx, workspace_rustc_args, &replayed_crates)
+            .await?;
+        for name in &replayed_crates {
+            session.sides.remove(name);
+        }
+        let side_builds = side_crates.iter().map(|name| async move {
+            let rustc_args = workspace_rustc_args
+                .replay_args(name)
+                .with_context(|| format!("Missing rustc args for replay: '{name}'"))?;
+            self.compile_dep_crate(ctx, name, rustc_args, Some(&self.side_dir(name)), || {})
+                .await
+                .with_context(|| format!("Failed to compile workspace crate '{name}'"))
+        });
+        futures_util::future::try_join_all(side_builds).await?;
+        session.sides.extend(side_crates);
+        session.additions = additions;
+
+        // Recompile the tip crate if the edit reaches it.
+        let mut artifacts = match &session.tip {
+            Some(tip)
+                if replayed_crates.is_empty()
+                    && !scope.bodies.contains(&tip_name)
+                    && !reached.contains(&tip_name) =>
+            {
+                let mut artifacts = tip.artifacts.clone();
+                artifacts.mode = ctx.mode.clone();
+                artifacts.build_id = ctx.build_id;
+                artifacts
+            }
+            _ => {
+                session.tip = None;
+                self.cargo_build(ctx).await?
+            }
+        };
+        artifacts.time_start = time_start;
 
         ctx.status_writing_patch();
         ctx.profile_phase("Patch: Cache Tip Objects");
@@ -189,22 +263,10 @@ impl BuildRequest {
 
         let mut dylibs = vec![];
 
-        // Tip objects from link_args are temps — safe to delete after linking.
-        let temp_objects: Vec<PathBuf> = artifacts
-            .workspace_rustc
-            .link_args
-            .iter()
-            .filter(|arg| arg.ends_with(".rcgu.o"))
-            .sorted()
-            .map(PathBuf::from)
-            .collect();
+        let mut workspace_rlibs =
+            self.workspace_hotpatch_link_rlibs(&artifacts.workspace_rustc, &linked_crates)?;
 
-        let workspace_rlibs =
-            self.workspace_hotpatch_link_rlibs(&artifacts.workspace_rustc, &replayed_crates)?;
-
-        // Merge both sets for the linker. Merge order
-        let mut object_files: Vec<PathBuf> = temp_objects.clone();
-        object_files.extend(workspace_rlibs.iter().cloned());
+        let mut object_files: Vec<PathBuf>;
 
         // On non-wasm platforms, we generate a special shim object file which converts symbols from
         // fat binary into direct addresses from the running process.
@@ -219,23 +281,44 @@ impl BuildRequest {
         // Requiring the ASLR offset here is necessary but unfortunately might be flakey in practice.
         // Android apps can take a long time to open, and a hot patch might've been issued in the interim,
         // making this hotpatch a failure.
-        if !self.is_wasm_or_wasi() {
-            object_files = super::statics::adopt_statics(
-                cache,
-                &object_files,
-                &self.triple,
-                &super::statics::llvm_tools(&self.workspace.sysroot),
-                &self.session_cache_dir().join("statics"),
-            )
-            .context("Failed to keep the program's statics")?;
+        if self.is_wasm_or_wasi() {
+            object_files = tip_objects(link_args);
+            object_files.extend(workspace_rlibs.iter().cloned());
+        } else {
+            let tools = self.patch_tools(cache);
+            if session.tip.is_none() {
+                self.keep_tip(&mut session, &tools, &artifacts)?;
+            }
+            for (name, rlib) in
+                &mut self.rlibs_by_crate(&artifacts.workspace_rustc, &linked_crates)?
+            {
+                if session.sides.contains(name) {
+                    let side = self.side_dir(name).join(rlib.file_name().unwrap());
+                    let slot = workspace_rlibs.iter_mut().find(|it| *it == rlib).unwrap();
+                    *slot = side;
+                }
+            }
 
+            let archives = workspace_rlibs
+                .iter()
+                .map(|rlib| session.archive(&tools, rlib))
+                .collect::<Result<Vec<_>>>()?;
+            let tip = session.tip.as_ref().context("The tip was just compiled")?;
+
+            ctx.profile_phase("Patch: Stub");
+            let units = tip
+                .units
+                .iter()
+                .chain(archives.iter().flat_map(|archive| &archive.units));
             let stub_bytes = crate::build::create_undefined_symbol_stub(
                 cache,
-                &object_files,
+                super::missing_symbols(units),
                 &self.triple,
                 *aslr_reference,
-            )
-            .expect("failed to resolve patch symbols");
+            )?;
+
+            object_files = tip.units.iter().map(|unit| unit.path.clone()).collect();
+            object_files.extend(archives.into_iter().map(|archive| archive.path));
 
             // Keep stub.o in the per-run session cache so concurrent sessions can't clobber it.
             let patch_file = self.session_cache_dir().join("stub.o");
@@ -318,23 +401,7 @@ impl BuildRequest {
             }
         }
 
-        // For some really weird reason that I think is because of dlopen caching, future loads of the
-        // jump library will fail if we don't remove the original fat file. I think this could be
-        // because of library versioning and namespaces, but really unsure.
-        //
-        // The errors if you forget to do this are *extremely* cryptic - missing symbols that never existed.
-        //
-        // Fortunately, this binary exists in two places - the deps dir and the target out dir. We
-        // can just remove the one in the deps dir and the problem goes away.
-        if let Some(idx) = link_args.iter().position(|arg| *arg == "-o") {
-            _ = std::fs::remove_file(PathBuf::from(link_args[idx + 1].as_str()));
-        }
-
-        // Clean up temp object files (tip incremental objects + stub.o).
-        // Cached dep objects in object_cache/ are NOT deleted — they persist across patches.
-        for file in &temp_objects {
-            _ = std::fs::remove_file(file);
-        }
+        self.discard_tip_outputs(link_args);
 
         // Now extract linker metadata from the fat binary (assets, plugin data)
         artifacts.assets = self
@@ -346,6 +413,161 @@ impl BuildRequest {
             .context("Failed to write index.html")?;
 
         Ok(artifacts)
+    }
+
+    /// Compile the crates in `order`, each as soon as the metadata of the ones it depends on is written.
+    async fn replay_crates(
+        &self,
+        ctx: &BuildContext,
+        workspace_rustc_args: &WorkspaceRustcArgs,
+        order: &[String],
+    ) -> Result<()> {
+        use futures_util::TryStreamExt;
+        use tokio::sync::{Semaphore, watch};
+
+        let (written, metadata): (Vec<_>, Vec<_>) =
+            order.iter().map(|_| watch::channel(false)).unzip();
+        let mut waits_for: Vec<Vec<watch::Receiver<bool>>> = vec![vec![]; order.len()];
+        for (name, metadata) in order.iter().zip(metadata) {
+            for dependent in self.workspace_dependents_of(name) {
+                if let Some(at) = order.iter().position(|it| *it == dependent) {
+                    waits_for[at].push(metadata.clone());
+                }
+            }
+        }
+        let cores = Semaphore::new(std::thread::available_parallelism().map_or(4, |it| it.get()));
+        let compiles: futures_util::stream::FuturesUnordered<_> = order
+            .iter()
+            .zip(written)
+            .zip(waits_for)
+            .map(|((name, written), waits_for)| {
+                let cores = &cores;
+                async move {
+                    for mut metadata in waits_for {
+                        // Fails only once the crate it waits for failed, and that error is the one to report.
+                        metadata.wait_for(|written| *written).await?;
+                    }
+                    let _core = cores.acquire().await?;
+                    let rustc_args = workspace_rustc_args
+                        .replay_args(name)
+                        .with_context(|| format!("Missing rustc args for replay: '{name}'"))?;
+                    self.compile_dep_crate(ctx, name, rustc_args, None, || {
+                        written.send_replace(true);
+                    })
+                    .await
+                    .with_context(|| format!("Failed to replay workspace crate '{name}'"))?;
+                    // rustc may not have told; the metadata is there now in any case.
+                    written.send_replace(true);
+                    anyhow::Ok(())
+                }
+            })
+            .collect();
+        compiles.try_collect().await
+    }
+
+    /// The crates and every workspace crate that depends on them, however indirectly.
+    fn workspace_dependents_closure<'a>(
+        &self,
+        crates: impl Iterator<Item = &'a String>,
+    ) -> HashSet<String> {
+        let mut to_visit: Vec<String> = crates.cloned().collect();
+        let mut closure = HashSet::new();
+        while let Some(name) = to_visit.pop() {
+            if closure.insert(name.clone()) {
+                to_visit.extend(self.workspace_dependents_of(&name));
+            }
+        }
+        closure
+    }
+
+    /// Where a crate's objects go when only its function bodies changed.
+    fn side_dir(&self, crate_name: &str) -> PathBuf {
+        self.session_cache_dir().join("sides").join(crate_name)
+    }
+
+    fn patch_tools<'a>(&'a self, cache: &'a super::HotpatchModuleCache) -> super::Tools<'a> {
+        super::Tools {
+            cache,
+            triple: &self.triple,
+            llvm: super::statics::llvm_tools(&self.workspace.sysroot),
+            dir: self.session_cache_dir().join("units"),
+        }
+    }
+
+    /// Keep the tip's objects for the patches that don't compile it, and drop rustc's temporary ones.
+    fn keep_tip(
+        &self,
+        session: &mut super::PatchSession,
+        tools: &super::Tools,
+        artifacts: &BuildArtifacts,
+    ) -> Result<()> {
+        let objects = tip_objects(&artifacts.workspace_rustc.link_args);
+        let units = session.units(tools, &objects)?;
+        session.tip = Some(super::Tip {
+            artifacts: artifacts.clone(),
+            units,
+        });
+        Ok(())
+    }
+
+    /// For some really weird reason that I think is because of dlopen caching, future loads of the
+    /// jump library will fail if we don't remove the original fat file. I think this could be
+    /// because of library versioning and namespaces, but really unsure.
+    ///
+    /// The errors if you forget to do this are *extremely* cryptic - missing symbols that never existed.
+    ///
+    /// Fortunately, this binary exists in two places - the deps dir and the target out dir. We
+    /// can just remove the one in the deps dir and the problem goes away.
+    fn discard_tip_outputs(&self, link_args: &[String]) {
+        if let Some(idx) = link_args.iter().position(|arg| *arg == "-o") {
+            _ = std::fs::remove_file(PathBuf::from(link_args[idx + 1].as_str()));
+        }
+        for file in tip_objects(link_args) {
+            _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// Do ahead of the first patch what every patch needs: compile the tip, and archive each crate's units.
+    ///
+    /// The session is free between crates, so a patch that comes first only waits for one.
+    pub(crate) async fn prepare_patches(&self, ctx: BuildContext) -> Result<()> {
+        let BuildMode::Thin {
+            workspace_rustc_args,
+            cache,
+            ..
+        } = &ctx.mode
+        else {
+            bail!("Not thin mode!")
+        };
+        let tools = self.patch_tools(cache);
+        {
+            let mut session = cache.session.lock().await;
+            if session.tip.is_none() {
+                let artifacts = self.cargo_build(&ctx).await?;
+                self.keep_tip(&mut session, &tools, &artifacts)?;
+                self.discard_tip_outputs(&artifacts.workspace_rustc.link_args);
+            }
+        }
+        let tip = self.tip_package_name();
+        let crates: Vec<String> = workspace_rustc_args
+            .rustc_args
+            .keys()
+            .filter_map(|key| key.strip_suffix(".lib").map(String::from))
+            .filter(|name| *name != tip)
+            .collect();
+        for name in crates {
+            // Built for another configuration, or not at all: a patch that needs it will say so.
+            let Ok(rlibs) = self.rlibs_by_crate(workspace_rustc_args, &[name]) else {
+                continue;
+            };
+            let mut session = cache.session.lock().await;
+            for (name, rlib) in rlibs {
+                if !session.sides.contains(&name) {
+                    tokio::task::block_in_place(|| session.archive(&tools, &rlib))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Take the original args passed to the "fat" build and then create the "thin" variant.
@@ -527,21 +749,32 @@ impl BuildRequest {
 
     /// Compile a workspace crate directly with `rustc` using its captured args.
     ///
-    /// This produces updated outputs at the same paths cargo originally wrote to.
+    /// This produces updated outputs at the same paths cargo originally wrote to, or in `side`.
     /// Used during thin builds to replay the modified workspace chain before the tip crate.
     async fn compile_dep_crate(
         &self,
         ctx: &BuildContext,
         crate_name: &str,
         rustc_args: &RustcArgs,
+        side: Option<&Path>,
+        metadata_written: impl Fn(),
     ) -> Result<()> {
-        let mut cmd = Command::new("rustc");
+        if let Some(side) = side {
+            // Every compile names its units anew.
+            let _ = std::fs::remove_dir_all(side);
+            std::fs::create_dir_all(side)?;
+        }
+
+        // The rustc cargo chose, not rustup's proxy, which would look the toolchain up again.
+        let mut cmd = Command::new(&rustc_args.args[0]);
+        cmd.kill_on_drop(true);
         cmd.current_dir(rustc_args.cwd.clone());
         cmd.env_clear();
 
         // Skip args[0] which is the rustc binary path captured by the wrapper.
         // We must also strip the dx linker override so replayed crates produce real outputs
         // instead of re-entering our no-link interception path.
+        let args_dir = dunce::canonicalize(self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?)?;
         let mut replay_args = Vec::with_capacity(rustc_args.args.len().saturating_sub(1));
         let mut idx = 1;
         while idx < rustc_args.args.len() {
@@ -558,6 +791,20 @@ impl BuildRequest {
                     .get(idx + 1)
                     .is_some_and(|next| next.starts_with("linker="))
             {
+                idx += 2;
+                continue;
+            }
+
+            if let ("--out-dir", Some(cargos)) = (arg.as_str(), rustc_args.args.get(idx + 1)) {
+                let out_dir = side.unwrap_or(Path::new(cargos));
+                replay_args.push(arg.clone());
+                replay_args.push(if self.isolates_bodies() {
+                    steady_out_dir(&args_dir, crate_name, out_dir)?
+                        .display()
+                        .to_string()
+                } else {
+                    out_dir.display().to_string()
+                });
                 idx += 2;
                 continue;
             }
@@ -591,8 +838,8 @@ impl BuildRequest {
         // compilations need to emit PIC-compatible objects too.
         if self.is_wasm_or_wasi() {
             cmd.arg("-Crelocation-model=pic");
-        } else {
-            // What `statics::adopt_statics` rewrites.
+        } else if !self.isolates_bodies() {
+            // What `statics::adopt` rewrites. The wrapper already asked for it otherwise.
             cmd.arg("--emit=llvm-bc");
         }
 
@@ -615,6 +862,7 @@ impl BuildRequest {
         let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
 
         let mut diagnostics: Vec<Diagnostic> = vec![];
+        let started = std::time::Instant::now();
 
         loop {
             let line = tokio::select! {
@@ -628,6 +876,9 @@ impl BuildRequest {
             // bail message, and on success the replayed build shouldn't be surfacing it either.
             if let Ok(diag) = serde_json::from_str::<Diagnostic>(&line) {
                 diagnostics.push(diag);
+            } else if line.contains(r#""emit":"metadata""#) {
+                tracing::debug!("{crate_name}: metadata after {:?}", started.elapsed());
+                metadata_written();
             }
         }
 
@@ -646,6 +897,8 @@ impl BuildRequest {
             }
             bail!("Failed to compile workspace dep crate '{crate_name}':{rendered}");
         }
+
+        tracing::debug!("{crate_name}: compiled after {:?}", started.elapsed());
 
         // On success, forward any diagnostics (warnings, notes) through the normal channel.
         for diag in diagnostics {
@@ -747,29 +1000,11 @@ impl BuildRequest {
         args: &WorkspaceRustcArgs,
         replayed_crates: &[String],
     ) -> Result<Vec<PathBuf>> {
-        // Resolve every replayed crate to its rlib path. Every crate must resolve —
-        // a missing rlib means we'd link a corrupted binary.
-        let mut wanted = HashSet::new();
-        for crate_name in replayed_crates {
-            let rustc_args = args
-                .rustc_args
-                .get(&format!("{crate_name}.lib"))
-                .with_context(|| {
-                    format!(
-                        "Missing captured rustc args for workspace crate '{crate_name}.lib' \
-                         (available: {:?})",
-                        args.rustc_args.keys().collect::<Vec<_>>()
-                    )
-                })?;
-
-            let rlib = self
-                .find_rlib_for_crate(crate_name, rustc_args)
-                .with_context(|| {
-                    format!("Could not find rlib for workspace crate '{crate_name}'")
-                })?;
-
-            wanted.insert(rlib);
-        }
+        let wanted: HashSet<PathBuf> = self
+            .rlibs_by_crate(args, replayed_crates)?
+            .into_iter()
+            .map(|(_, rlib)| rlib)
+            .collect();
 
         // Preserve the link order from the original fat build for any rlibs that appear
         // in the captured link args.
@@ -793,6 +1028,36 @@ impl BuildRequest {
         ordered.extend(remaining);
 
         Ok(ordered)
+    }
+
+    /// Resolve every crate to its rlib path. Every crate must resolve — a missing rlib means we'd
+    /// link a corrupted binary.
+    fn rlibs_by_crate(
+        &self,
+        args: &WorkspaceRustcArgs,
+        crates: &[String],
+    ) -> Result<Vec<(String, PathBuf)>> {
+        crates
+            .iter()
+            .map(|crate_name| {
+                let rustc_args = args
+                    .rustc_args
+                    .get(&format!("{crate_name}.lib"))
+                    .with_context(|| {
+                        format!(
+                            "Missing captured rustc args for workspace crate '{crate_name}.lib' \
+                             (available: {:?})",
+                            args.rustc_args.keys().collect::<Vec<_>>()
+                        )
+                    })?;
+                let rlib = self
+                    .find_rlib_for_crate(crate_name, rustc_args)
+                    .with_context(|| {
+                        format!("Could not find rlib for workspace crate '{crate_name}'")
+                    })?;
+                Ok((crate_name.clone(), rlib))
+            })
+            .collect()
     }
 
     /// Patches are stored in the same directory as the main executable, but with a name based on the
@@ -1600,6 +1865,25 @@ fn is_cargo_built_rlib(rlib: &Path, build_dir: &Path) -> bool {
 /// `-force_load` / `--whole-archive` ("file is empty").
 fn cached_archive_has_contents(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.len() > 0)
+}
+
+/// The tip's own objects among the linker's arguments.
+fn tip_objects(link_args: &[String]) -> Vec<PathBuf> {
+    link_args
+        .iter()
+        .filter(|arg| arg.ends_with(".rcgu.o"))
+        .sorted()
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Whether rustc compiles the crate incrementally. When it doesn't, an optimised crate's metadata also carries facts
+/// it deduced from function bodies, which dependents are compiled by.
+fn is_incremental(rustc_args: &RustcArgs) -> bool {
+    rustc_args
+        .args
+        .iter()
+        .any(|arg| arg.trim_start_matches("-C").starts_with("incremental="))
 }
 
 #[cfg(test)]

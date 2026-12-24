@@ -26,7 +26,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::{BuildContext, BuildId, BuildMode, HotpatchModuleCache};
+use super::{BuildContext, BuildId, BuildMode, HotpatchModuleCache, PatchScope};
 use dioxus_cli_config::{ALWAYS_ON_TOP_ENV, APP_TITLE_ENV};
 
 /// The component of the serve engine that watches ongoing builds and manages their state, open handle,
@@ -110,6 +110,12 @@ pub(crate) struct AppBuilder {
     /// Each patch includes objects from ALL crates in this set.
     pub modified_crates: HashSet<String>,
 
+    /// The edits no patch has delivered yet: a failed or replaced build leaves them for the next.
+    pub pending: PatchScope,
+
+    /// Gets the first patch's reusable parts ready while the app runs.
+    pub preparation: Option<JoinHandle<()>>,
+
     /// The build profiling spans for us to generate a flamegraph from.
     pub profile_spans: Vec<BuildPhaseProfile>,
 }
@@ -168,6 +174,8 @@ impl AppBuilder {
             artifacts: None,
             pid: None,
             modified_crates: HashSet::new(),
+            pending: PatchScope::default(),
+            preparation: None,
             profile_spans: Vec::new(),
         })
     }
@@ -367,8 +375,13 @@ impl AppBuilder {
         &mut self,
         changed_files: Vec<PathBuf>,
         changed_crates: Vec<String>,
+        scope: PatchScope,
         build_id: BuildId,
     ) {
+        self.pending.bodies.extend(scope.bodies);
+        self.pending.interfaces.extend(scope.interfaces);
+        self.pending.additions.extend(scope.additions);
+
         // We need the rustc args from the original build to pass to the new build
         let Some(artifacts) = self.artifacts.as_ref().cloned() else {
             tracing::warn!(
@@ -450,6 +463,7 @@ impl AppBuilder {
                 BuildMode::Thin {
                     changed_files,
                     modified_crates: self.modified_crates.clone(),
+                    scope: self.pending.clone(),
                     workspace_rustc_args: artifacts.workspace_rustc,
                     aslr_reference,
                     cache,
@@ -458,6 +472,38 @@ impl AppBuilder {
             );
             async move { request.build(ctx).await }
         });
+    }
+
+    /// Get the parts every patch reuses ready in the background, now that the app is about to open.
+    pub(crate) fn prepare_patches(&mut self) {
+        let Some(artifacts) = &self.artifacts else {
+            return;
+        };
+        let (BuildMode::Fat, Some(cache)) = (&artifacts.mode, &artifacts.patch_cache) else {
+            return;
+        };
+        if !self.build.isolates_bodies() {
+            return;
+        }
+        let mode = BuildMode::Thin {
+            changed_files: vec![],
+            modified_crates: HashSet::new(),
+            scope: PatchScope::default(),
+            workspace_rustc_args: artifacts.workspace_rustc.clone(),
+            aslr_reference: 0,
+            cache: cache.clone(),
+        };
+        // Its progress isn't the app's.
+        let (tx, _) = futures_channel::mpsc::unbounded();
+        let ctx = BuildContext::new(tx, mode, artifacts.build_id);
+        let request = self.build.clone();
+        self.preparation = Some(tokio::spawn(async move {
+            let started = SystemTime::now();
+            match request.prepare_patches(ctx).await {
+                Ok(()) => tracing::debug!("Ready to patch after {:?}", started.elapsed()),
+                Err(err) => tracing::warn!("Failed to prepare for patches: {err:#}"),
+            }
+        }));
     }
 
     /// Restart this builder with new build arguments.
@@ -469,6 +515,10 @@ impl AppBuilder {
 
         // A full rebuild resets all accumulated hotpatch state — the fat binary is a clean baseline.
         self.modified_crates.clear();
+        self.pending = PatchScope::default();
+        if let Some(preparation) = self.preparation.take() {
+            preparation.abort();
+        }
         self.profile_spans.clear();
         self.build_task = tokio::spawn({
             let request = self.build.clone();
@@ -890,6 +940,7 @@ impl AppBuilder {
 
         // Commit this patch
         self.patches.push(jump_table.clone());
+        self.pending = PatchScope::default();
 
         Ok(jump_table)
     }

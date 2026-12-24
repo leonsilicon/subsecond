@@ -16,17 +16,21 @@ mod web;
 mod windows;
 
 mod assets;
+mod body_edits;
 mod builder;
 mod context;
 mod link;
 mod patch;
-mod statics;
+mod patch_session;
 mod renderer;
 mod request;
+mod statics;
 
 pub(crate) use android::AndroidTools;
 pub(crate) use assets::*;
+pub(crate) use body_edits::*;
 pub(crate) use builder::*;
 pub(crate) use context::*;
 pub(crate) use patch::*;
+pub(crate) use patch_session::*;
 pub(crate) use request::*;

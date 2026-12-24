@@ -86,6 +86,7 @@ impl HotpatchTip {
             workspace_rustc_args,
             changed_files: vec![],
             modified_crates: std::collections::HashSet::new(),
+            scope: Default::default(),
             aslr_reference: self.aslr_reference,
             cache: cache.clone(),
         };

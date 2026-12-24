@@ -63,7 +63,8 @@ axum = { workspace = true, default-features = true, features = ["ws"] }
 axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
 axum-extra = { workspace = true, features = ["typed-header"] }
 tower-http = { workspace = true, features = ["full"] }
-syn = { workspace = true, features = ["full"] }
+syn = { workspace = true, features = ["full", "visit", "visit-mut"] }
+quote = { workspace = true }
 
 walkdir = { workspace = true }
 dunce = { workspace = true }

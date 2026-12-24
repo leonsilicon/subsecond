@@ -6,12 +6,10 @@
 //! program already has becomes a declaration, which compiles to an access through the GOT, and the stub object then
 //! gives it the original's address like any other undefined symbol.
 
-use super::HotpatchModuleCache;
 use anyhow::{Context, Result, bail};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use std::{
     collections::HashMap,
-    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -25,123 +23,40 @@ pub(crate) fn llvm_tools(sysroot: &Path) -> PathBuf {
         .join("bin")
 }
 
-/// The patch's objects and rlibs with every static the program already has left to the program. Files that define none
-/// come back as they are; rewritten ones are written to `out`.
-pub(crate) fn adopt_statics(
-    cache: &HotpatchModuleCache,
-    files: &[PathBuf],
-    triple: &Triple,
+/// Writes the object to `out` with every static the program already has left to the program. Whether there was any: an
+/// object that names none isn't written.
+pub(crate) fn adopt(
+    statics: &ProgramStatics,
+    object: &[u8],
+    bitcode: &Path,
     tools: &Path,
     out: &Path,
-) -> Result<Vec<PathBuf>> {
-    let program = Program::new(cache, triple);
-    let _ = std::fs::remove_dir_all(out);
-    let mut adopted = 0;
-    let mut result = Vec::with_capacity(files.len());
-    for (index, file) in files.iter().enumerate() {
-        let dir = out.join(index.to_string());
-        let rewritten = if file.extension().is_some_and(|ext| ext == "rlib") {
-            rewrite_rlib(&program, file, tools, &dir, &mut adopted)?
-        } else {
-            let bytes = std::fs::read(file)?;
-            match program.defines_kept_static(&bytes)? {
-                true => Some(rewrite_object(
-                    &program,
-                    &file.with_extension("bc"),
-                    file.file_name().unwrap().as_ref(),
-                    tools,
-                    &dir,
-                    &mut adopted,
-                )?),
-                false => None,
-            }
-        };
-        result.push(rewritten.unwrap_or_else(|| file.clone()));
+) -> Result<bool> {
+    if !statics.concerns(object)? {
+        return Ok(false);
     }
-    tracing::debug!("Patch keeps {adopted} of the program's statics");
-    Ok(result)
-}
-
-fn rewrite_rlib(
-    program: &Program,
-    rlib: &Path,
-    tools: &Path,
-    dir: &Path,
-    adopted: &mut usize,
-) -> Result<Option<PathBuf>> {
-    let mut archive = ar::Archive::new(std::fs::File::open(rlib)?);
-    let mut members = vec![];
-    while let Some(entry) = archive.next_entry() {
-        let mut entry = entry?;
-        let name = String::from_utf8_lossy(entry.header().identifier()).to_string();
-        if name.ends_with(".o") {
-            let mut bytes = vec![];
-            entry.read_to_end(&mut bytes)?;
-            members.push((name, bytes));
-        }
-    }
-    let kept = members
-        .iter()
-        .map(|(_, bytes)| program.defines_kept_static(bytes))
-        .collect::<Result<Vec<_>>>()?;
-    if !kept.contains(&true) {
-        return Ok(None);
-    }
-
-    std::fs::create_dir_all(dir)?;
-    let single = members.len() == 1;
-    let mut objects = vec![];
-    for ((name, bytes), kept) in members.iter().zip(kept) {
-        if !kept {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes)?;
-            objects.push(path);
-            continue;
-        }
-        let mut bitcode = rlib.with_file_name(name).with_extension("bc");
-        if single && !bitcode.exists() {
-            // rustc names a lone unit's bitcode after the crate.
-            let stem = rlib.file_stem().unwrap().to_string_lossy();
-            bitcode = rlib.with_file_name(format!("{}.bc", stem.trim_start_matches("lib")));
-        }
-        objects.push(rewrite_object(
-            program,
-            &bitcode,
-            name.as_ref(),
-            tools,
-            dir,
-            adopted,
-        )?);
-    }
-    let path = dir.join(rlib.with_extension("a").file_name().unwrap());
-    write_archive(tools, program.triple, &path, &objects)?;
-    Ok(Some(path))
-}
-
-fn rewrite_object(
-    program: &Program,
-    bitcode: &Path,
-    name: &Path,
-    tools: &Path,
-    dir: &Path,
-    adopted: &mut usize,
-) -> Result<PathBuf> {
     if !bitcode.exists() {
-        bail!("No bitcode at {} to keep its statics with", bitcode.display());
+        bail!(
+            "No bitcode at {} to keep its statics with",
+            bitcode.display()
+        );
     }
-    std::fs::create_dir_all(dir)?;
-    let object = dir.join(name);
-    let ir = object.with_extension("ll");
-    run(Command::new(tools.join("llvm-dis")).arg(bitcode).arg("-o").arg(&ir))?;
-    let (text, count) = program.leave_statics(&std::fs::read_to_string(&ir)?)?;
-    *adopted += count;
-    std::fs::write(&ir, text)?;
-    run(Command::new(tools.join("llc"))
-        .args(["-O2", "-filetype=obj", "-relocation-model=pic"])
-        .arg(&ir)
+    let ir = out.with_extension("ll");
+    run(Command::new(tools.join("llvm-dis"))
+        .arg(bitcode)
         .arg("-o")
-        .arg(&object))?;
-    Ok(object)
+        .arg(&ir))?;
+    let (text, count) = statics.leave(&std::fs::read_to_string(&ir)?)?;
+    if count > 0 {
+        std::fs::write(&ir, text)?;
+        run(Command::new(tools.join("llc"))
+            .args(["-O2", "-filetype=obj", "-relocation-model=pic"])
+            .arg(&ir)
+            .arg("-o")
+            .arg(out))?;
+    }
+    let _ = std::fs::remove_file(&ir);
+    Ok(count > 0)
 }
 
 /// Archives `members` with LLVM's archiver, which aligns them as Apple's linker requires.
@@ -177,14 +92,13 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// The running program's symbols, as LLVM names them.
-struct Program<'a> {
-    triple: &'a Triple,
+/// The running program's writable statics, as LLVM names them.
+#[derive(Default)]
+pub struct ProgramStatics {
     /// Mach-O symbols carry an extra leading underscore.
     prefix: &'static str,
-    names: HashMap<&'a str, ()>,
     /// Every name under the part before LLVM's own suffixes (`.0`, `.b`, `.llvm.123`).
-    stems: HashMap<&'a str, Vec<&'a str>>,
+    stems: HashMap<String, Vec<String>>,
 }
 
 fn stem(name: &str) -> &str {
@@ -194,16 +108,36 @@ fn stem(name: &str) -> &str {
     }
 }
 
-impl<'a> Program<'a> {
-    fn new(cache: &'a HotpatchModuleCache, triple: &'a Triple) -> Self {
+fn is_writable(file: &object::File, symbol: &object::Symbol) -> bool {
+    symbol
+        .section_index()
+        .and_then(|index| file.section_by_index(index).ok())
+        .is_some_and(|section| {
+            matches!(
+                section.kind(),
+                SectionKind::Data
+                    | SectionKind::UninitializedData
+                    | SectionKind::Common
+                    | SectionKind::Tls
+                    | SectionKind::UninitializedTls
+                    | SectionKind::TlsVariables
+            )
+        })
+}
+
+impl ProgramStatics {
+    pub(crate) fn new(program: &object::File, triple: &Triple) -> Self {
         let prefix = match triple.binary_format {
             BinaryFormat::Macho => "_",
             _ => "",
         };
-        let mut names = HashMap::new();
-        let mut stems: HashMap<_, Vec<_>> = HashMap::new();
-        for (name, symbol) in &cache.symbol_table {
-            if symbol.is_undefined || name.ends_with("$tlv$init") {
+        let mut stems: HashMap<String, Vec<String>> = HashMap::new();
+        for symbol in program.symbols() {
+            let Ok(name) = symbol.name() else { continue };
+            if symbol.is_undefined()
+                || name.ends_with("$tlv$init")
+                || !is_writable(program, &symbol)
+            {
                 continue;
             }
             let Some(name) = name.strip_prefix(prefix) else {
@@ -211,36 +145,19 @@ impl<'a> Program<'a> {
             };
             // Android's emulated thread-locals are reached through a control variable.
             let name = name.strip_prefix("__emutls_v.").unwrap_or(name);
-            names.insert(name, ());
-            stems.entry(stem(name)).or_default().push(name);
+            let names = stems.entry(stem(name).to_string()).or_default();
+            if !names.iter().any(|known| known == name) {
+                names.push(name.to_string());
+            }
         }
-        Self {
-            triple,
-            prefix,
-            names,
-            stems,
-        }
+        Self { prefix, stems }
     }
 
-    /// Whether the object defines a writable static that the program has too.
-    fn defines_kept_static(&self, object: &[u8]) -> Result<bool> {
+    /// Whether the object defines one of the statics, or uses one that another unit of its crate defines.
+    fn concerns(&self, object: &[u8]) -> Result<bool> {
         let file = object::File::parse(object)?;
         Ok(file.symbols().any(|symbol| {
-            let writable = symbol
-                .section_index()
-                .and_then(|index| file.section_by_index(index).ok())
-                .is_some_and(|section| {
-                    matches!(
-                        section.kind(),
-                        SectionKind::Data
-                            | SectionKind::UninitializedData
-                            | SectionKind::Common
-                            | SectionKind::Tls
-                            | SectionKind::UninitializedTls
-                            | SectionKind::TlsVariables
-                    )
-                });
-            writable
+            (symbol.is_undefined() || is_writable(&file, &symbol))
                 && symbol.name().is_ok_and(|name| {
                     let name = name.strip_prefix(self.prefix).unwrap_or(name);
                     let name = name.strip_prefix("__emutls_v.").unwrap_or(name);
@@ -249,8 +166,8 @@ impl<'a> Program<'a> {
         }))
     }
 
-    /// The module's text with each static the program has declared instead of defined, and how many there were.
-    fn leave_statics(&self, ir: &str) -> Result<(String, usize)> {
+    /// The module's text with each of the statics declared to be elsewhere, and how many lines that changed.
+    fn leave(&self, ir: &str) -> Result<(String, usize)> {
         let mut renamed = vec![];
         let mut count = 0;
         let mut text = String::with_capacity(ir.len());
@@ -261,8 +178,9 @@ impl<'a> Program<'a> {
             }
             match Static::parse(line) {
                 Some(found) if self.stems.contains_key(stem(found.name)) => {
-                    if !self.names.contains_key(found.name) {
-                        renamed.push((found.name.to_string(), self.counterpart(found.name)?));
+                    let counterpart = self.counterpart(found.name)?;
+                    if counterpart != found.name {
+                        renamed.push((found.name.to_string(), counterpart));
                     }
                     count += 1;
                     text.push_str(&found.declaration());
@@ -280,8 +198,12 @@ impl<'a> Program<'a> {
     /// The program's name for a static whose own name LLVM gave another suffix in this build.
     fn counterpart(&self, name: &str) -> Result<String> {
         let candidates = &self.stems[stem(name)];
+        if candidates.iter().any(|known| known == name) {
+            return Ok(name.to_string());
+        }
         // Only a promoted static's suffix, which names the module, may differ: any other says it was split or shrunk.
-        let promoted = |name: &str| name == stem(name) || name[stem(name).len()..].starts_with(".llvm.");
+        let promoted =
+            |name: &str| name == stem(name) || name[stem(name).len()..].starts_with(".llvm.");
         match candidates.as_slice() {
             [only] if promoted(only) && promoted(name) => Ok(only.to_string()),
             _ => bail!(
@@ -291,7 +213,7 @@ impl<'a> Program<'a> {
     }
 }
 
-/// A mutable static's definition in LLVM's text form.
+/// A mutable static in LLVM's text form: defined here, or in another unit of the crate.
 struct Static<'a> {
     name: &'a str,
     thread_local: Option<&'a str>,
@@ -308,7 +230,11 @@ impl<'a> Static<'a> {
         }
         let (head, body) = rest.split_once("global ")?;
         let words = || head.split_whitespace();
-        if words().any(|word| matches!(word, "constant" | "alias" | "ifunc" | "external" | "appending")) {
+        if words().any(|word| matches!(word, "constant" | "alias" | "ifunc" | "appending")) {
+            return None;
+        }
+        // One of another crate's is already reached through the GOT.
+        if words().any(|word| word == "external") && !words().any(|word| word == "hidden") {
             return None;
         }
         let ty = &body[..type_length(body)?];
@@ -323,9 +249,18 @@ impl<'a> Static<'a> {
     }
 
     fn declaration(&self) -> String {
-        let thread_local = self.thread_local.map(|word| format!("{word} ")).unwrap_or_default();
-        let align = self.align.map(|align| format!(", align {align}")).unwrap_or_default();
-        format!("@{} = external {thread_local}global {}{align}", self.name, self.ty)
+        let thread_local = self
+            .thread_local
+            .map(|word| format!("{word} "))
+            .unwrap_or_default();
+        let align = self
+            .align
+            .map(|align| format!(", align {align}"))
+            .unwrap_or_default();
+        format!(
+            "@{} = external {thread_local}global {}{align}",
+            self.name, self.ty
+        )
     }
 }
 
@@ -336,11 +271,11 @@ fn type_length(text: &str) -> Option<usize> {
         match character {
             '[' | '{' | '<' | '(' => depth += 1,
             ']' | '}' | '>' | ')' => depth = depth.checked_sub(1)?,
-            ' ' if depth == 0 => return Some(at),
+            ' ' | ',' if depth == 0 => return Some(at),
             _ => {}
         }
     }
-    None
+    Some(text.len())
 }
 
 #[cfg(test)]
@@ -353,6 +288,15 @@ mod tests {
         assert_eq!(
             Static::parse(line).unwrap().declaration(),
             "@_RNvA = external thread_local global <{ [8 x i8], ptr }>, align 8"
+        );
+    }
+
+    #[test]
+    fn reaches_another_units_through_the_got() {
+        let line = "@_RNvA = external hidden global <{ [8 x i8] }>, align 8";
+        assert_eq!(
+            Static::parse(line).unwrap().declaration(),
+            "@_RNvA = external global <{ [8 x i8] }>, align 8"
         );
     }
 

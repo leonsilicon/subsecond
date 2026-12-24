@@ -313,6 +313,9 @@ pub enum BuildMode {
         /// Cumulative set of all workspace crates modified since the fat build.
         modified_crates: HashSet<String>,
 
+        /// What has to be compiled for this patch. Everything else is linked as it was last built.
+        scope: super::PatchScope,
+
         /// Cache of initial binary parsing which speeds up stub creation
         cache: Arc<HotpatchModuleCache>,
     },
@@ -1602,7 +1605,9 @@ impl BuildRequest {
                     .get(&format!("{}.bin", self.tip_crate_name()))
                     .context("Missing rustc args for tip crate")?;
 
-                let mut cmd = Command::new("rustc");
+                // The rustc cargo chose, not rustup's proxy, which would look the toolchain up again.
+                let mut cmd = Command::new(&rustc_args.args[0]);
+                cmd.kill_on_drop(true);
                 cmd.current_dir(&rustc_args.cwd);
                 cmd.env_clear();
                 cmd.args(rustc_args.args[1..].iter());
@@ -1670,9 +1675,26 @@ impl BuildRequest {
                 // the RUSTC_WORKSPACE_WRAPPER value *in the artifact hash*)
                 cmd.env("RUSTC_WORKSPACE_WRAPPER", Workspace::path_to_dx()?);
 
+                if matches!(build_mode, BuildMode::Fat) && self.isolates_bodies() {
+                    cmd.env(
+                        crate::DX_RUSTC_FLAGS_ENV_VAR,
+                        super::ISOLATION_FLAGS.join("\n"),
+                    );
+                }
+
                 Ok(cmd)
             }
         }
+    }
+
+    /// Whether workspace crates are compiled so that a function body's edit stays in its own crate.
+    ///
+    /// The flags for it are unstable.
+    pub(crate) fn isolates_bodies(&self) -> bool {
+        !self.is_wasm_or_wasi()
+            && ["nightly", "-dev"]
+                .iter()
+                .any(|channel| self.workspace.rustc_version.contains(channel))
     }
 
     /// Create a list of arguments for cargo builds

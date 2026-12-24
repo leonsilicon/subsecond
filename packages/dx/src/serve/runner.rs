@@ -1,7 +1,7 @@
 use super::{AppBuilder, ServeUpdate, WebServer};
 use crate::{
     BuildArtifacts, BuildId, BuildMode, BuildTargets, BuilderUpdate, BundleFormat,
-    HotpatchModuleCache, Result, ServeArgs, TailwindCli, TraceSrc, Workspace,
+    HotpatchModuleCache, PatchScope, Reach, Result, ServeArgs, TailwindCli, TraceSrc, Workspace,
     platform_override::CommandWithPlatformOverrides,
 };
 use anyhow::{Context, bail};
@@ -22,7 +22,7 @@ use notify::{
     event::{MetadataKind, ModifyKind},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
     sync::Arc,
@@ -413,6 +413,8 @@ impl AppServer {
         // when this is true.
         let mut needs_deep_rebuild = false;
 
+        let scope = self.patch_scope(files);
+
         // We attempt to hotreload rsx blocks without a full rebuild
         for path in files {
             // for various assets that might be linked in, we just try to hotreloading them forcefully
@@ -629,11 +631,17 @@ impl AppServer {
                     self.client.patch_rebuild(
                         files.to_vec(),
                         changed_crates.clone(),
+                        scope.clone(),
                         BuildId::PRIMARY,
                     );
 
                     if let Some(server) = self.server.as_mut() {
-                        server.patch_rebuild(files.to_vec(), changed_crates, BuildId::SECONDARY);
+                        server.patch_rebuild(
+                            files.to_vec(),
+                            changed_crates,
+                            scope,
+                            BuildId::SECONDARY,
+                        );
                     }
                     self.clear_hot_reload_changes();
                     self.clear_cached_rsx();
@@ -704,7 +712,10 @@ impl AppServer {
     ) -> Result<()> {
         // Make sure to save artifacts regardless of if we're opening the app or not
         match artifacts.build_id {
-            BuildId::PRIMARY => self.client.artifacts = Some(artifacts.clone()),
+            BuildId::PRIMARY => {
+                self.client.artifacts = Some(artifacts.clone());
+                self.client.prepare_patches();
+            }
             BuildId::SECONDARY => {
                 if let Some(server) = self.server.as_mut() {
                     server.artifacts = Some(artifacts.clone());
@@ -1187,7 +1198,42 @@ impl AppServer {
         }
     }
 
+    /// The few folders that together hold every local crate: the workspace's top-level ones, and any crate outside it.
+    /// `None` when a crate is the workspace's root itself.
+    fn watch_roots(&self) -> Option<BTreeSet<PathBuf>> {
+        let workspace = self.workspace.krates.workspace_root().as_std_path();
+        self.all_watched_crates()
+            .into_iter()
+            .map(|krate| match krate.strip_prefix(workspace) {
+                Ok(relative) => relative
+                    .components()
+                    .next()
+                    .map(|first| workspace.join(first)),
+                Err(_) => Some(krate),
+            })
+            .collect()
+    }
+
     fn watch_filesystem(&mut self) {
+        // macOS follows a whole tree as cheaply as a file, but starts its event stream over for each path added. With
+        // the thousands of paths of a large workspace that takes long, and the stream can stay silent afterwards.
+        if cfg!(target_os = "macos") && self.server.is_none() {
+            if let Some(roots) = self.watch_roots() {
+                let workspace = self.workspace.krates.workspace_root().as_std_path();
+                for (path, mode) in roots
+                    .iter()
+                    .map(|root| (root.as_path(), RecursiveMode::Recursive))
+                    .chain([(workspace, RecursiveMode::NonRecursive)])
+                {
+                    tracing::debug!("Watching {path:?}");
+                    if let Err(err) = self.watcher.watch(path, mode) {
+                        handle_notify_error(err);
+                    }
+                }
+                return;
+            }
+        }
+
         // Watch the folders of the crates that we're interested in
         for path in self.watch_paths(
             self.client.build.crate_dir(),
@@ -1475,6 +1521,61 @@ impl AppServer {
         // Longer chain = deeper in dep tree = should compile first
         crates_with_depth.sort_by_key(|b| std::cmp::Reverse(b.1));
         crates_with_depth.into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// The changed files' crates, by how far the changes reach.
+    fn patch_scope(&self, files: &[PathBuf]) -> PatchScope {
+        let mut changed: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+        for path in files {
+            if let Some(name) = self.file_to_workspace_crate(path) {
+                changed.entry(name).or_default().push(path);
+            }
+        }
+        let mut scope = PatchScope::default();
+        for (name, paths) in changed {
+            match self.edit_reach(&name, &paths) {
+                Some(Reach::Home) => {
+                    scope.bodies.insert(name);
+                }
+                Some(Reach::Additions) => {
+                    scope.additions.insert(name.clone());
+                    scope.bodies.insert(name);
+                }
+                Some(Reach::Interface) | None => {
+                    scope.interfaces.insert(name);
+                }
+            }
+        }
+        scope
+    }
+
+    /// How far the edits to some files of a crate reach, if that can be told from their sources.
+    fn edit_reach(&self, crate_name: &str, paths: &[&PathBuf]) -> Option<Reach> {
+        let mut old = vec![];
+        let mut new = vec![];
+        for path in paths {
+            old.push(syn::parse_file(&self.file_map.get(*path)?.contents).ok()?);
+            new.push(syn::parse_file(&std::fs::read_to_string(path).ok()?).ok()?);
+        }
+        if old
+            .iter()
+            .zip(&new)
+            .all(|(old, new)| crate::only_bodies_differ(old, new))
+        {
+            return Some(Reach::Home);
+        }
+        // Whether others see a private item depends on what the rest of the crate does with it.
+        for (path, file) in &self.file_map {
+            if !paths.contains(&path)
+                && path.extension().is_some_and(|it| it == "rs")
+                && self.file_to_workspace_crate(path).as_deref() == Some(crate_name)
+            {
+                let file = syn::parse_file(&file.contents).ok()?;
+                old.push(file.clone());
+                new.push(file);
+            }
+        }
+        Some(crate::reach(&old, &new))
     }
 
     /// Map a changed file path to the workspace crate it belongs to.

@@ -3201,6 +3201,7 @@ dependencies = [
  "pdb",
  "plist",
  "prettyplease",
+ "quote",
  "ratatui",
  "rayon",
  "regex",

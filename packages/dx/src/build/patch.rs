@@ -1,5 +1,4 @@
 use anyhow::Context;
-use itertools::Itertools;
 use object::{
     Endianness, Object, ObjectSection, ObjectSymbol, SymbolFlags, SymbolKind, SymbolScope,
     macho::{self},
@@ -9,7 +8,6 @@ use object::{
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::Read,
     ops::Range,
     path::Path,
     path::PathBuf,
@@ -89,6 +87,12 @@ pub struct HotpatchModuleCache {
     /// adjacent symbol addresses in the `__thread_data` section. This lets us provide
     /// correctly-sized TLS init data in stubs instead of defaulting to pointer_width.
     pub tls_init_sizes: HashMap<String, (u64, u64)>,
+
+    /// The statics a patch leaves to the program.
+    pub statics: super::statics::ProgramStatics,
+
+    /// What the patches of this program share.
+    pub session: Arc<tokio::sync::Mutex<super::PatchSession>>,
 }
 
 pub struct CachedSymbol {
@@ -354,6 +358,7 @@ impl HotpatchModuleCache {
                 }
 
                 HotpatchModuleCache {
+                    statics: super::statics::ProgramStatics::new(&obj, triple),
                     symbol_table,
                     path: original.to_path_buf(),
                     old_bytes,
@@ -908,24 +913,10 @@ fn collect_func_ifuncs(m: &Module) -> HashMap<&str, i32> {
 /// todo... we need to wire up the cache
 pub fn create_undefined_symbol_stub(
     cache: &HotpatchModuleCache,
-    incrementals: &[PathBuf],
+    undefined_symbols: Vec<String>,
     triple: &Triple,
     aslr_reference: u64,
 ) -> Result<Vec<u8>> {
-    let sorted: Vec<_> = incrementals.iter().sorted().collect();
-
-    // Find all the undefined symbols in the incrementals
-    let mut undefined_symbols = HashSet::new();
-    let mut defined_symbols = HashSet::new();
-
-    for path in sorted {
-        collect_stub_symbols_from_path(path, &mut undefined_symbols, &mut defined_symbols)?;
-    }
-    let undefined_symbols: Vec<_> = undefined_symbols
-        .difference(&defined_symbols)
-        .cloned()
-        .collect();
-
     tracing::trace!("Undefined symbols: {:#?}", undefined_symbols);
 
     // Create a new object file (architecture doesn't matter much for our purposes)
@@ -1375,54 +1366,6 @@ fn emit_macho_tlv_stub(
             },
         },
     )?;
-    Ok(())
-}
-
-fn collect_stub_symbols_from_path(
-    path: &Path,
-    undefined_symbols: &mut HashSet<String>,
-    defined_symbols: &mut HashSet<String>,
-) -> Result<()> {
-    let bytes = std::fs::read(path).with_context(|| format!("failed to read {path:?}"))?;
-
-    if path
-        .extension()
-        .is_some_and(|ext| matches!(ext.to_str(), Some("rlib" | "a")))
-    {
-        let mut archive = ar::Archive::new(std::io::Cursor::new(bytes));
-        while let Some(entry) = archive.next_entry() {
-            let mut entry = entry?;
-            let name = std::str::from_utf8(entry.header().identifier()).unwrap_or_default();
-
-            if name.ends_with(".rmeta") || !(name.ends_with(".o") || name.ends_with(".obj")) {
-                continue;
-            }
-
-            let mut entry_bytes = Vec::with_capacity(entry.header().size() as usize);
-            entry.read_to_end(&mut entry_bytes)?;
-            collect_stub_symbols_from_bytes(&entry_bytes, undefined_symbols, defined_symbols)?;
-        }
-
-        return Ok(());
-    }
-
-    collect_stub_symbols_from_bytes(&bytes, undefined_symbols, defined_symbols)
-}
-
-fn collect_stub_symbols_from_bytes(
-    bytes: &[u8],
-    undefined_symbols: &mut HashSet<String>,
-    defined_symbols: &mut HashSet<String>,
-) -> Result<()> {
-    let file = File::parse(bytes)?;
-    for symbol in file.symbols() {
-        if symbol.is_undefined() {
-            undefined_symbols.insert(symbol.name()?.to_string());
-        } else if symbol.is_global() {
-            defined_symbols.insert(symbol.name()?.to_string());
-        }
-    }
-
     Ok(())
 }
 

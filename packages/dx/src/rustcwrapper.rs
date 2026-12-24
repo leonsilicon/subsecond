@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env::{args, vars},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -44,6 +44,9 @@ pub struct RustcArgs {
 /// separate file in this directory: `{dir}/{crate_name}.json`.
 pub const DX_RUSTC_WRAPPER_ENV_VAR: &str = "DX_RUSTC";
 
+/// Flags, one per line, that the wrapper adds to every workspace crate built for the app itself.
+pub const DX_RUSTC_FLAGS_ENV_VAR: &str = "DX_RUSTC_FLAGS";
+
 /// Is `dx` being used as a rustc wrapper?
 ///
 /// This is primarily used to intercept cargo, enabling fast hot-patching by caching the environment
@@ -66,7 +69,14 @@ pub fn run_rustc() -> ExitCode {
 
     // Cargo invokes a workspace wrapper like: `wrapper-name rustc [args...]`
     // We skip our own executable name (`wrapper-name`) to get the args passed to us.
-    let captured_args = args().skip(1).collect::<Vec<_>>();
+    let mut captured_args = args().skip(1).collect::<Vec<_>>();
+    let mut steady_dir = None;
+    if let Ok(flags) = std::env::var(DX_RUSTC_FLAGS_ENV_VAR) {
+        if is_app_crate(&captured_args) {
+            captured_args.extend(flags.lines().map(String::from));
+            steady_dir = steady_output(&args_dir, &captured_args);
+        }
+    }
 
     let rustc_args = RustcArgs {
         args: captured_args.clone(),
@@ -88,7 +98,7 @@ pub fn run_rustc() -> ExitCode {
 
     // Run the actual rustc command.
     // We want all stdout/stderr to be inherited, so the user sees the compiler output.
-    let mut cmd = rustc_command(&captured_args);
+    let mut cmd = rustc_command(&steady_dir.unwrap_or(captured_args));
     cmd.envs(rustc_args.envs);
     cmd.current_dir(rustc_args.cwd);
     cmd.stdout(std::process::Stdio::inherit());
@@ -97,6 +107,55 @@ pub fn run_rustc() -> ExitCode {
     // Spawn the process and propagate its exit code.
     let status = cmd.status().expect("Failed to execute rustc command");
     std::process::exit(status.code().unwrap_or(1)); // Exit with 1 if process was killed by signal
+}
+
+/// The arguments of a library's compile with its output folder named through its steady link.
+fn steady_output(args_dir: &Path, args: &[String]) -> Option<Vec<String>> {
+    let after = |flag: &str| args.iter().position(|arg| arg == flag).map(|at| at + 1);
+    if args.get(after("--crate-type")?)? != "lib" {
+        return None;
+    }
+    let (name, out_dir) = (args.get(after("--crate-name")?)?, after("--out-dir")?);
+    let link = steady_out_dir(args_dir, name, Path::new(args.get(out_dir)?)).ok()?;
+    let mut args = args.to_vec();
+    args[out_dir] = link.display().to_string();
+    Some(args)
+}
+
+/// Points a crate's own link at `out_dir` and returns the link, for rustc to write through.
+///
+/// rustc reuses no compiled unit when the *name* of its output folder changes. Going through one link lets a patch
+/// put its outputs elsewhere and still reuse everything cargo's build compiled.
+pub fn steady_out_dir(
+    args_dir: &Path,
+    crate_name: &str,
+    out_dir: &Path,
+) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let links = args_dir.join("out");
+        std::fs::create_dir_all(&links)?;
+        let link = links.join(crate_name);
+        if std::fs::read_link(&link).ok().as_deref() != Some(out_dir) {
+            let new = links.join(format!("{crate_name}.new"));
+            let _ = std::fs::remove_file(&new);
+            std::os::unix::fs::symlink(out_dir, &new)?;
+            std::fs::rename(&new, &link)?;
+        }
+        Ok(link)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (args_dir, crate_name);
+        Ok(out_dir.to_path_buf())
+    }
+}
+
+/// Whether cargo is compiling a crate for the app's target: not probing rustc, and not building a macro or build
+/// script, which get no `--target`.
+fn is_app_crate(args: &[String]) -> bool {
+    let name = args.iter().skip_while(|arg| *arg != "--crate-name").nth(1);
+    name.is_some_and(|name| name != "___") && args.iter().any(|arg| arg.starts_with("--target"))
 }
 
 /// The rustc command for the arguments cargo hands a workspace wrapper.
