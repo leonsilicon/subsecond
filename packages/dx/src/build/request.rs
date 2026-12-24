@@ -1331,7 +1331,15 @@ impl BuildRequest {
             | BundleFormat::Ios
             | BundleFormat::Server => {
                 std::fs::create_dir_all(self.exe_dir())?;
-                std::fs::copy(&artifacts.exe, self.main_exe())?;
+                let exe = self.main_exe();
+                if std::fs::copy(&artifacts.exe, &exe).is_err() {
+                    // macOS may refuse to clone a file with its attributes into an app, but not to write one there.
+                    std::fs::write(&exe, std::fs::read(&artifacts.exe)?)?;
+                    std::fs::set_permissions(
+                        &exe,
+                        std::fs::metadata(&artifacts.exe)?.permissions(),
+                    )?;
+                }
             }
         }
 
