@@ -5,7 +5,7 @@
 //! must copy (generic, `const`, `#[inline]`, and those whose return type hides part of the body).
 
 use quote::ToTokens;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 
@@ -18,12 +18,12 @@ pub(crate) const ISOLATION_FLAGS: &[&str] = &[
 ];
 
 /// Who can tell a crate's old sources from its new ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
     /// Nobody outside the crate.
     Home,
     /// Only code written since, which may use what was added.
-    Additions,
+    Additions(Additions),
     /// Code already compiled against the crate.
     Interface,
 }
@@ -36,6 +36,28 @@ pub(crate) fn only_bodies_differ(old: &syn::File, new: &syn::File) -> bool {
         tokens(&file)
     };
     outline(old) == outline(new)
+}
+
+/// What a crate has gained, or changed while nobody else used it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Additions {
+    pub names: BTreeSet<String>,
+    /// Something is in use without being named, such as a trait's implementation.
+    pub nameless: bool,
+}
+
+impl Additions {
+    pub fn extend(&mut self, other: Additions) {
+        self.names.extend(other.names);
+        self.nameless |= other.nameless;
+    }
+
+    /// Whether the code may use any of it.
+    pub fn used_by(&self, code: &str) -> bool {
+        self.nameless
+            || (self.names.iter().any(|name| code.contains(name.as_str()))
+                && words(code).any(|word| self.names.contains(word)))
+    }
 }
 
 /// How far the edits between two versions of all of a crate's files reach.
@@ -60,21 +82,28 @@ pub(crate) fn reach(
         .collect();
 
     let mut before = visible(&old, &unused);
-    // Nobody uses those yet.
-    let mut added = !unused.is_empty();
-    for (item, count) in visible(&new, &unused) {
+    let mut added = Additions {
+        names: unused.iter().map(|it| it.to_string()).collect(),
+        nameless: false,
+    };
+    for (item, (count, ident)) in visible(&new, &unused) {
         match before.remove(item) {
-            Some(was) if was == count => {}
+            Some((was, _)) if was == count => {}
             Some(_) => return Reach::Interface,
             // A type that starts to need dropping is dropped by its dependents too.
             None if words(item).any(|word| word == "Drop") => return Reach::Interface,
-            None => added = true,
+            None => match ident {
+                Some(ident) => _ = added.names.insert(ident.to_string()),
+                None => added.nameless = true,
+            },
         }
     }
-    match (before.is_empty(), added) {
-        (false, _) => Reach::Interface,
-        (true, true) => Reach::Additions,
-        (true, false) => Reach::Home,
+    if !before.is_empty() {
+        Reach::Interface
+    } else if added != Additions::default() {
+        Reach::Additions(added)
+    } else {
+        Reach::Home
     }
 }
 
@@ -83,6 +112,8 @@ struct Piece {
     tokens: String,
     /// What code has to call it to use it, for the pieces that only a name leads to.
     name: Option<String>,
+    /// What it is called, if anything.
+    ident: Option<String>,
     public: bool,
 }
 
@@ -90,7 +121,10 @@ struct Piece {
 ///
 /// A piece that only the crate itself can name counts once something visible mentions its name, such as a generic
 /// function that uses a private constant: dependents have a copy of that function, and so of the constant.
-fn visible<'a>(pieces: &'a [Piece], unused: &HashSet<&str>) -> HashMap<&'a str, usize> {
+fn visible<'a>(
+    pieces: &'a [Piece],
+    unused: &HashSet<&str>,
+) -> HashMap<&'a str, (usize, Option<&'a str>)> {
     let (mut found, mut private): (Vec<&Piece>, Vec<&Piece>) = pieces.iter().partition(|it| {
         it.name
             .as_deref()
@@ -101,7 +135,9 @@ fn visible<'a>(pieces: &'a [Piece], unused: &HashSet<&str>) -> HashMap<&'a str, 
     while !found.is_empty() {
         for piece in found.drain(..) {
             mentioned.extend(words(&piece.tokens));
-            *seen.entry(piece.tokens.as_str()).or_insert(0) += 1;
+            seen.entry(piece.tokens.as_str())
+                .or_insert((0, piece.ident.as_deref()))
+                .0 += 1;
         }
         (found, private) = private.into_iter().partition(|it| {
             it.name
@@ -121,6 +157,7 @@ fn pieces(files: &[syn::File]) -> Vec<Piece> {
             pieces.push(Piece {
                 tokens: tokens(attr),
                 name: None,
+                ident: None,
                 public: true,
             });
         }
@@ -139,6 +176,14 @@ fn collect(path: &str, items: Vec<syn::Item>, pieces: &mut Vec<Piece>) {
             _ => (None, true),
         };
         let name = name.map(|it| it.to_string());
+        let ident = match &item {
+            syn::Item::Struct(it) => Some(it.ident.to_string()),
+            syn::Item::Enum(it) => Some(it.ident.to_string()),
+            syn::Item::Type(it) => Some(it.ident.to_string()),
+            syn::Item::Static(it) => Some(it.ident.to_string()),
+            syn::Item::Mod(it) => Some(it.ident.to_string()),
+            _ => name.clone(),
+        };
         match item {
             syn::Item::Use(it) => {
                 let attrs: String = it.attrs.iter().map(tokens).collect();
@@ -164,6 +209,7 @@ fn collect(path: &str, items: Vec<syn::Item>, pieces: &mut Vec<Piece>) {
                     };
                     pieces.push(Piece {
                         tokens: format!("{header} {}", tokens(&item)),
+                        ident: name.clone(),
                         name,
                         public,
                     });
@@ -172,6 +218,7 @@ fn collect(path: &str, items: Vec<syn::Item>, pieces: &mut Vec<Piece>) {
                     pieces.push(Piece {
                         tokens: header,
                         name: None,
+                        ident: None,
                         public: true,
                     });
                 }
@@ -179,6 +226,7 @@ fn collect(path: &str, items: Vec<syn::Item>, pieces: &mut Vec<Piece>) {
             item => pieces.push(Piece {
                 tokens: format!("{path}{}", tokens(&item)),
                 name,
+                ident,
                 public,
             }),
         }
@@ -210,9 +258,11 @@ fn imports(
         syn::UseTree::Rename(it) => Some(&it.rename).filter(|name| *name != "_"),
         syn::UseTree::Glob(_) => None,
     };
+    let name = name.map(|it| it.to_string());
     pieces.push(Piece {
         tokens: format!("{path}{}", tokens(tree)),
-        name: name.map(|it| it.to_string()),
+        ident: name.clone(),
+        name,
         public,
     });
 }
@@ -371,6 +421,13 @@ fn self_contained(block: &syn::Block) -> bool {
 mod tests {
     use super::*;
 
+    fn added(names: &[&str]) -> Reach {
+        Reach::Additions(Additions {
+            names: names.iter().map(|it| it.to_string()).collect(),
+            nameless: names.is_empty(),
+        })
+    }
+
     fn edit(old: &str, new: &str) -> Reach {
         reach(
             &[syn::parse_file(old).unwrap()],
@@ -436,24 +493,24 @@ mod tests {
             (
                 "pub fn unused() {}",
                 "pub fn unused(x: u8) {}",
-                Reach::Additions,
+                added(&["unused"]),
             ),
             (
                 "pub const unused: u8 = 1;",
                 "pub const unused: u8 = 2;",
-                Reach::Additions,
+                added(&["unused"]),
             ),
             (
                 "pub use a::{b, unused};",
                 "pub use a::{b};",
-                Reach::Additions,
+                added(&["unused"]),
             ),
             (
                 "impl A { pub fn unused() {} }",
                 "impl A {}",
-                Reach::Additions,
+                added(&["unused"]),
             ),
-            ("pub use a::{b};", "pub use a::{b, c};", Reach::Additions),
+            ("pub use a::{b};", "pub use a::{b, c};", added(&["c"])),
             ("pub use a::A;", "pub use b::A;", Reach::Interface),
             ("use Tr as _;", "", Reach::Interface),
             (
@@ -514,16 +571,16 @@ mod tests {
     #[test]
     fn new_public_code_is_an_addition() {
         for (old, new, reach) in [
-            ("", "pub fn a() {}", Reach::Additions),
+            ("", "pub fn a() {}", added(&["a"])),
             (
                 "struct A;",
                 "struct A; impl Clone for A { fn clone(&self) -> A { A } }",
-                Reach::Additions,
+                added(&[]),
             ),
             (
                 "impl A { pub fn a() {} }",
                 "impl A { pub fn a() {} pub fn b() {} }",
-                Reach::Additions,
+                added(&["b"]),
             ),
             (
                 "struct A;",

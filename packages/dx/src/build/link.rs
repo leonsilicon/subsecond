@@ -176,17 +176,25 @@ impl BuildRequest {
         };
         // A crate compiled after another gained something may use it, so it needs the other's new metadata. That
         // means compiling the other in place, along with whatever else was compiled against its old metadata.
-        let mut additions: HashSet<String> = &session.additions | &scope.additions;
+        let mut additions = session.additions.clone();
+        super::merge_additions(&mut additions, scope.additions.clone());
         loop {
-            let compiled = &reached | &scope.bodies;
-            let used = additions.iter().find(|name| {
+            let used = additions.iter().find(|(name, additions)| {
                 let dependents = self.workspace_dependents_closure([*name].into_iter());
+                let mut edited = scope
+                    .bodies
+                    .union(&scope.interfaces)
+                    .filter(|it| it != name && dependents.contains(*it));
                 reached.contains(*name)
-                    || compiled
-                        .iter()
-                        .any(|it| it != *name && dependents.contains(it))
+                    || edited.any(|it| {
+                        workspace_rustc_args
+                            .replay_args(it)
+                            .is_none_or(|args| uses(args, additions))
+                    })
             });
-            let Some(name) = used.cloned() else { break };
+            let Some(name) = used.map(|(name, _)| name.clone()) else {
+                break;
+            };
             additions.remove(&name);
             reached.extend(self.workspace_dependents_closure([&name].into_iter()));
         }
@@ -210,7 +218,7 @@ impl BuildRequest {
             let rustc_args = workspace_rustc_args
                 .replay_args(name)
                 .with_context(|| format!("Missing rustc args for replay: '{name}'"))?;
-            self.compile_dep_crate(ctx, name, rustc_args, Some(&self.side_dir(name)), || {})
+            self.compile_dep_crate(ctx, name, rustc_args, &self.side_dir(name), &[], || {})
                 .await
                 .with_context(|| format!("Failed to compile workspace crate '{name}'"))
         });
@@ -416,6 +424,9 @@ impl BuildRequest {
     }
 
     /// Compile the crates in `order`, each as soon as the metadata of the ones it depends on is written.
+    ///
+    /// They are compiled against each other in folders of their own, which take the place of cargo's once all are
+    /// done: whatever stops this leaves crates that still match each other.
     async fn replay_crates(
         &self,
         ctx: &BuildContext,
@@ -435,13 +446,20 @@ impl BuildRequest {
                 }
             }
         }
+        let stages = self.stages(workspace_rustc_args, order)?;
+        let moved: Vec<(String, String)> = stages
+            .iter()
+            .map(|(cargos, stage)| (cargos.display().to_string(), stage.display().to_string()))
+            .collect();
         let cores = Semaphore::new(std::thread::available_parallelism().map_or(4, |it| it.get()));
         let compiles: futures_util::stream::FuturesUnordered<_> = order
             .iter()
             .zip(written)
             .zip(waits_for)
-            .map(|((name, written), waits_for)| {
+            .zip(&stages)
+            .map(|(((name, written), waits_for), (_, stage))| {
                 let cores = &cores;
+                let moved = &moved;
                 async move {
                     for mut metadata in waits_for {
                         // Fails only once the crate it waits for failed, and that error is the one to report.
@@ -451,7 +469,7 @@ impl BuildRequest {
                     let rustc_args = workspace_rustc_args
                         .replay_args(name)
                         .with_context(|| format!("Missing rustc args for replay: '{name}'"))?;
-                    self.compile_dep_crate(ctx, name, rustc_args, None, || {
+                    self.compile_dep_crate(ctx, name, rustc_args, stage, moved, || {
                         written.send_replace(true);
                     })
                     .await
@@ -462,7 +480,51 @@ impl BuildRequest {
                 }
             })
             .collect();
-        compiles.try_collect().await
+        compiles.try_collect::<()>().await?;
+
+        // Nothing here waits, so nothing can stop it halfway.
+        for (cargos, stage) in stages.iter().filter(|(cargos, stage)| cargos != stage) {
+            for entry in std::fs::read_dir(cargos)?.flatten() {
+                if entry.path().extension().is_some_and(|it| it == "bc") {
+                    std::fs::remove_file(entry.path())?;
+                }
+            }
+            for entry in std::fs::read_dir(stage)?.flatten() {
+                std::fs::rename(entry.path(), cargos.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each crate's output folder and the one that stands in for it during a replay.
+    fn stages(
+        &self,
+        workspace_rustc_args: &WorkspaceRustcArgs,
+        order: &[String],
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        // On the same volume as cargo's, for renaming.
+        let root = self.target_dir.join("dx").join(".stages");
+        let mut stages: Vec<(PathBuf, PathBuf)> = vec![];
+        for name in order {
+            let args = &workspace_rustc_args
+                .replay_args(name)
+                .with_context(|| format!("Missing rustc args for replay: '{name}'"))?
+                .args;
+            let out_dir = args
+                .iter()
+                .position(|arg| arg == "--out-dir")
+                .and_then(|at| args.get(at + 1))
+                .with_context(|| format!("No --out-dir in the rustc args of '{name}'"))?;
+            stages.push((PathBuf::from(out_dir), root.join(name)));
+        }
+        // With cargo's older layout, where crates share a folder, there is nothing to stand in for.
+        let mut seen = HashSet::new();
+        if !stages.iter().all(|(cargos, _)| seen.insert(cargos.clone())) {
+            for (cargos, stage) in &mut stages {
+                *stage = cargos.clone();
+            }
+        }
+        Ok(stages)
     }
 
     /// The crates and every workspace crate that depends on them, however indirectly.
@@ -568,6 +630,41 @@ impl BuildRequest {
             }
         }
         Ok(())
+    }
+
+    /// Compile the dependents of the crates that gained something, and whether there were any.
+    pub(crate) async fn catch_up(&self, ctx: BuildContext) -> Result<bool> {
+        let BuildMode::Thin {
+            workspace_rustc_args,
+            cache,
+            ..
+        } = &ctx.mode
+        else {
+            bail!("Not thin mode!")
+        };
+        {
+            let mut session = cache.session.lock().await;
+            if session.additions.is_empty() {
+                return Ok(false);
+            }
+            let compiled = self
+                .workspace_dependents_closure(session.additions.keys())
+                .into_iter()
+                .filter(|name| workspace_rustc_args.replay_args(name).is_some())
+                .collect();
+            let order = self.workspace_hotpatch_replay_order(&compiled)?;
+
+            self.replay_crates(&ctx, workspace_rustc_args, &order)
+                .await?;
+            for name in &order {
+                session.sides.remove(name);
+            }
+            session.additions.clear();
+
+            session.tip = None;
+        }
+        self.prepare_patches(ctx).await?;
+        Ok(true)
     }
 
     /// Take the original args passed to the "fat" build and then create the "thin" variant.
@@ -756,13 +853,14 @@ impl BuildRequest {
         ctx: &BuildContext,
         crate_name: &str,
         rustc_args: &RustcArgs,
-        side: Option<&Path>,
+        out_dir: &Path,
+        moved: &[(String, String)],
         metadata_written: impl Fn(),
     ) -> Result<()> {
-        if let Some(side) = side {
+        if !rustc_args.args.iter().any(|arg| Path::new(arg) == out_dir) {
             // Every compile names its units anew.
-            let _ = std::fs::remove_dir_all(side);
-            std::fs::create_dir_all(side)?;
+            let _ = std::fs::remove_dir_all(out_dir);
+            std::fs::create_dir_all(out_dir)?;
         }
 
         // The rustc cargo chose, not rustup's proxy, which would look the toolchain up again.
@@ -795,8 +893,7 @@ impl BuildRequest {
                 continue;
             }
 
-            if let ("--out-dir", Some(cargos)) = (arg.as_str(), rustc_args.args.get(idx + 1)) {
-                let out_dir = side.unwrap_or(Path::new(cargos));
+            if arg == "--out-dir" {
                 replay_args.push(arg.clone());
                 replay_args.push(if self.isolates_bodies() {
                     steady_out_dir(&args_dir, crate_name, out_dir)?
@@ -806,6 +903,13 @@ impl BuildRequest {
                     out_dir.display().to_string()
                 });
                 idx += 2;
+                continue;
+            }
+
+            // The other crates compiled alongside this one.
+            if let Some((from, to)) = moved.iter().find(|(from, _)| arg.contains(from)) {
+                replay_args.push(arg.replace(from, to));
+                idx += 1;
                 continue;
             }
 
@@ -1875,6 +1979,19 @@ fn tip_objects(link_args: &[String]) -> Vec<PathBuf> {
         .sorted()
         .map(PathBuf::from)
         .collect()
+}
+
+/// Whether the crate's sources mention any of the additions, or can't be told not to.
+fn uses(rustc_args: &RustcArgs, additions: &super::Additions) -> bool {
+    let sources = dep_info_path_for_rustc_args(&rustc_args.args)
+        .and_then(|path| RustcDepInfo::from_file(&path).ok())
+        .map(|info| info.canonicalize(rustc_args.cwd.clone()).files);
+    sources.is_none_or(|files| {
+        files
+            .iter()
+            .filter(|file| file.extension().is_some_and(|it| it == "rs"))
+            .any(|file| std::fs::read_to_string(file).is_ok_and(|code| additions.used_by(&code)))
+    })
 }
 
 /// Whether rustc compiles the crate incrementally. When it doesn't, an optimised crate's metadata also carries facts

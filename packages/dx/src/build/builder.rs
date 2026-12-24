@@ -116,6 +116,9 @@ pub(crate) struct AppBuilder {
     /// Gets the first patch's reusable parts ready while the app runs.
     pub preparation: Option<JoinHandle<()>>,
 
+    /// Compiles what a patch left behind, until the next one.
+    pub catching_up: Option<JoinHandle<()>>,
+
     /// The build profiling spans for us to generate a flamegraph from.
     pub profile_spans: Vec<BuildPhaseProfile>,
 }
@@ -176,6 +179,7 @@ impl AppBuilder {
             modified_crates: HashSet::new(),
             pending: PatchScope::default(),
             preparation: None,
+            catching_up: None,
             profile_spans: Vec::new(),
         })
     }
@@ -378,9 +382,10 @@ impl AppBuilder {
         scope: PatchScope,
         build_id: BuildId,
     ) {
-        self.pending.bodies.extend(scope.bodies);
-        self.pending.interfaces.extend(scope.interfaces);
-        self.pending.additions.extend(scope.additions);
+        self.pending.extend(scope);
+        if let Some(catching_up) = self.catching_up.take() {
+            catching_up.abort();
+        }
 
         // We need the rustc args from the original build to pass to the new build
         let Some(artifacts) = self.artifacts.as_ref().cloned() else {
@@ -476,14 +481,44 @@ impl AppBuilder {
 
     /// Get the parts every patch reuses ready in the background, now that the app is about to open.
     pub(crate) fn prepare_patches(&mut self) {
-        let Some(artifacts) = &self.artifacts else {
+        let Some(ctx) = self.background_patch_context() else {
             return;
         };
-        let (BuildMode::Fat, Some(cache)) = (&artifacts.mode, &artifacts.patch_cache) else {
+        let request = self.build.clone();
+        self.preparation = Some(tokio::spawn(async move {
+            let started = SystemTime::now();
+            match request.prepare_patches(ctx).await {
+                Ok(()) => tracing::debug!("Ready to patch after {:?}", started.elapsed()),
+                Err(err) => tracing::warn!("Failed to prepare for patches: {err:#}"),
+            }
+        }));
+    }
+
+    /// Once nothing was edited for a moment, compile the dependents of the crates that gained something. Otherwise the
+    /// first edit that uses it would have to wait for that.
+    fn catch_up(&mut self) {
+        let Some(ctx) = self.background_patch_context() else {
             return;
+        };
+        let request = self.build.clone();
+        self.catching_up = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let started = SystemTime::now();
+            match request.catch_up(ctx).await {
+                Ok(false) => {}
+                Ok(true) => tracing::debug!("Caught up after {:?}", started.elapsed()),
+                Err(err) => tracing::debug!("Failed to catch up: {err:#}"),
+            }
+        }));
+    }
+
+    fn background_patch_context(&self) -> Option<BuildContext> {
+        let artifacts = self.artifacts.as_ref()?;
+        let (BuildMode::Fat, Some(cache)) = (&artifacts.mode, &artifacts.patch_cache) else {
+            return None;
         };
         if !self.build.isolates_bodies() {
-            return;
+            return None;
         }
         let mode = BuildMode::Thin {
             changed_files: vec![],
@@ -495,15 +530,7 @@ impl AppBuilder {
         };
         // Its progress isn't the app's.
         let (tx, _) = futures_channel::mpsc::unbounded();
-        let ctx = BuildContext::new(tx, mode, artifacts.build_id);
-        let request = self.build.clone();
-        self.preparation = Some(tokio::spawn(async move {
-            let started = SystemTime::now();
-            match request.prepare_patches(ctx).await {
-                Ok(()) => tracing::debug!("Ready to patch after {:?}", started.elapsed()),
-                Err(err) => tracing::warn!("Failed to prepare for patches: {err:#}"),
-            }
-        }));
+        Some(BuildContext::new(tx, mode, artifacts.build_id))
     }
 
     /// Restart this builder with new build arguments.
@@ -516,8 +543,10 @@ impl AppBuilder {
         // A full rebuild resets all accumulated hotpatch state — the fat binary is a clean baseline.
         self.modified_crates.clear();
         self.pending = PatchScope::default();
-        if let Some(preparation) = self.preparation.take() {
-            preparation.abort();
+        for task in [self.preparation.take(), self.catching_up.take()] {
+            if let Some(task) = task {
+                task.abort();
+            }
         }
         self.profile_spans.clear();
         self.build_task = tokio::spawn({
@@ -941,6 +970,7 @@ impl AppBuilder {
         // Commit this patch
         self.patches.push(jump_table.clone());
         self.pending = PatchScope::default();
+        self.catch_up();
 
         Ok(jump_table)
     }

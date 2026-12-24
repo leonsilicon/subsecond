@@ -1537,8 +1537,8 @@ impl AppServer {
                 Some(Reach::Home) => {
                     scope.bodies.insert(name);
                 }
-                Some(Reach::Additions) => {
-                    scope.additions.insert(name.clone());
+                Some(Reach::Additions(additions)) => {
+                    scope.additions.insert(name.clone(), additions);
                     scope.bodies.insert(name);
                 }
                 Some(Reach::Interface) | None => {

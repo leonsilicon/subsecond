@@ -4,8 +4,8 @@
 //! Everything else (the tip's objects, the units whose statics were left to the program, each crate's archive and
 //! symbols) is kept here, for as long as the fat build it belongs to.
 
-use super::HotpatchModuleCache;
 use super::statics::{self, write_archive};
+use super::{Additions, HotpatchModuleCache};
 use crate::BuildArtifacts;
 use anyhow::{Context, Result};
 use object::{Object, ObjectSymbol};
@@ -25,18 +25,36 @@ use target_lexicon::Triple;
 pub struct PatchScope {
     /// Crates that changed in nothing another compiled crate sees, such as the bodies of ordinary functions.
     pub bodies: HashSet<String>,
-    /// Those of them that gained something a crate edited later may use.
-    pub additions: HashSet<String>,
+    /// What some of them gained that a crate edited later may use.
+    pub additions: HashMap<String, Additions>,
     /// Crates whose dependents may see the change.
     pub interfaces: HashSet<String>,
+}
+
+impl PatchScope {
+    pub fn extend(&mut self, other: PatchScope) {
+        self.bodies.extend(other.bodies);
+        self.interfaces.extend(other.interfaces);
+        merge_additions(&mut self.additions, other.additions);
+    }
+}
+
+pub(crate) fn merge_additions(
+    into: &mut HashMap<String, Additions>,
+    from: HashMap<String, Additions>,
+) {
+    for (name, additions) in from {
+        into.entry(name).or_default().extend(additions);
+    }
 }
 
 #[derive(Default)]
 pub struct PatchSession {
     /// Crates whose newest objects are in their side folder instead of where cargo put them.
     pub sides: HashSet<String>,
-    /// Crates with additions that their dependents' metadata doesn't have yet.
-    pub additions: HashSet<String>,
+    /// What crates have gained since the metadata in cargo's folder was written.
+    pub additions: HashMap<String, Additions>,
+
     /// The tip as last compiled.
     pub tip: Option<Tip>,
     units: HashMap<u64, Arc<Unit>>,
