@@ -20,6 +20,7 @@ mod builder;
 mod context;
 mod link;
 mod patch;
+mod statics;
 mod renderer;
 mod request;
 

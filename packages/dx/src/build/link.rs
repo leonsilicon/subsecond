@@ -220,6 +220,15 @@ impl BuildRequest {
         // Android apps can take a long time to open, and a hot patch might've been issued in the interim,
         // making this hotpatch a failure.
         if !self.is_wasm_or_wasi() {
+            object_files = super::statics::adopt_statics(
+                cache,
+                &object_files,
+                &self.triple,
+                &super::statics::llvm_tools(&self.workspace.sysroot),
+                &self.session_cache_dir().join("statics"),
+            )
+            .context("Failed to keep the program's statics")?;
+
             let stub_bytes = crate::build::create_undefined_symbol_stub(
                 cache,
                 &object_files,
@@ -582,6 +591,9 @@ impl BuildRequest {
         // compilations need to emit PIC-compatible objects too.
         if self.is_wasm_or_wasi() {
             cmd.arg("-Crelocation-model=pic");
+        } else {
+            // What `statics::adopt_statics` rewrites.
+            cmd.arg("--emit=llvm-bc");
         }
 
         // Stream stdout/stderr and collect diagnostics/text lines. The captured rustc args
@@ -989,6 +1001,18 @@ impl BuildRequest {
             // but is necessary for some linkers to work properly.
             // We ignore its error in case it doesn't recognize the architecture
             if self.linker_flavor() == LinkerFlavor::Darwin {
+                // Apple's linker ignores members that aren't 8-byte aligned, and `ar` doesn't align them.
+                let aligned = out_ar_path.with_extension("aligned.a");
+                let tools = super::statics::llvm_tools(&self.workspace.sysroot);
+                match super::statics::write_archive(
+                    &tools,
+                    &self.triple,
+                    &aligned,
+                    std::slice::from_ref(&out_ar_path),
+                ) {
+                    Ok(()) => std::fs::rename(&aligned, &out_ar_path)?,
+                    Err(err) => tracing::warn!("Failed to align the fat archive: {err}"),
+                }
                 if let Some(ranlib) = Workspace::select_ranlib() {
                     _ = Command::new(ranlib).arg(&out_ar_path).output().await;
                 }

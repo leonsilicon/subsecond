@@ -96,6 +96,8 @@ pub struct CachedSymbol {
     pub kind: SymbolKind,
     pub is_undefined: bool,
     pub is_weak: bool,
+    /// A Mach-O thread-local's descriptor.
+    pub is_tlv: bool,
     pub size: u64,
     pub flags: SymbolFlags<SectionId, SymbolId>,
 }
@@ -152,6 +154,7 @@ impl HotpatchModuleCache {
                                     },
                                     is_undefined,
                                     is_weak: false,
+                                    is_tlv: false,
                                     size: 0,
                                     flags: SymbolFlags::None,
                                 },
@@ -172,6 +175,7 @@ impl HotpatchModuleCache {
                                     kind: SymbolKind::Data,
                                     is_undefined,
                                     is_weak: false,
+                                    is_tlv: false,
                                     size: 0,
                                     flags: SymbolFlags::None,
                                 },
@@ -295,6 +299,10 @@ impl HotpatchModuleCache {
                                 address: s.address(),
                                 is_undefined: s.is_undefined(),
                                 is_weak: s.is_weak(),
+                                is_tlv: s
+                                    .section_index()
+                                    .and_then(|i| obj.section_by_index(i).ok())
+                                    .is_some_and(|s| s.kind() == object::SectionKind::TlsVariables),
                                 kind: s.kind(),
                                 size: s.size(),
                                 flags,
@@ -1013,6 +1021,11 @@ pub fn create_undefined_symbol_stub(
 
         let abs_addr = sym.address + aslr_offset;
 
+        if sym.is_tlv {
+            emit_macho_tlv_stub(&mut obj, &name[name_offset..], abs_addr)?;
+            continue;
+        }
+
         match sym.kind {
             // Handle synthesized window linker cross-dll statics.
             //
@@ -1305,6 +1318,64 @@ pub fn create_undefined_symbol_stub(
     }
 
     Ok(obj.write()?)
+}
+
+/// A thread-local descriptor that answers with the running program's own variable (from DioxusLabs/dioxus#5808).
+fn emit_macho_tlv_stub(
+    obj: &mut object::write::Object<'_>,
+    name: &str,
+    original: u64,
+) -> Result<()> {
+    let code: Vec<u8> = match obj.architecture() {
+        object::Architecture::Aarch64 => [
+            0xa9bf7bf0u32,
+            0xf9400400,
+            0xf9400010,
+            0xd63f0200,
+            0xa8c17bf0,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect(),
+        object::Architecture::X86_64 => vec![0x57, 0x48, 0x8b, 0x7f, 0x08, 0xff, 0x17, 0x5f, 0xc3],
+        arch => {
+            return Err(PatchError::UnsupportedPlatform(format!(
+                "Mach-O TLS on {arch:?}"
+            )));
+        }
+    };
+    let text = obj.section_id(StandardSection::Text);
+    let thunk = obj.append_section_data(text, &code, 8);
+    let text_symbol = obj.section_symbol(text);
+    let data = obj.section_id(StandardSection::Data);
+    let mut descriptor = [0u8; 24];
+    descriptor[8..16].copy_from_slice(&original.to_le_bytes());
+    let offset = obj.append_section_data(data, &descriptor, 8);
+    obj.add_symbol(Symbol {
+        name: name.as_bytes().to_vec(),
+        value: offset,
+        size: 24,
+        kind: SymbolKind::Data,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Section(data),
+        flags: SymbolFlags::None,
+    });
+    obj.add_relocation(
+        data,
+        object::write::Relocation {
+            offset,
+            symbol: text_symbol,
+            addend: thunk as i64,
+            flags: object::RelocationFlags::Generic {
+                kind: object::RelocationKind::Absolute,
+                encoding: object::RelocationEncoding::Generic,
+                size: 64,
+            },
+        },
+    )?;
+    Ok(())
 }
 
 fn collect_stub_symbols_from_path(
