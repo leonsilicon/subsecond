@@ -26,6 +26,8 @@ pub struct Workspace {
     pub(crate) ignore: Gitignore,
     pub(crate) cargo_toml: cargo_toml::Manifest,
     pub(crate) android_tools: Option<Arc<AndroidTools>>,
+    /// Each workspace crate's dependents in the workspace, once something asked (`BuildRequest::workspace_dependents_of`).
+    pub(crate) dependents: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
 }
 
 /// Cargo's build dir from `cargo metadata`, falling back to the target dir for cargo versions
@@ -149,6 +151,7 @@ impl Workspace {
             ignore,
             cargo_toml,
             android_tools,
+            dependents: Default::default(),
         });
 
         tracing::debug!(

@@ -382,9 +382,16 @@ impl BuildRequest {
         let main_package = &workspace.krates[crate_package];
 
         // A package without a program is patched as the shared library an app of its own loads.
-        let has = |kind| main_package.targets.iter().any(|it| it.kind.contains(&kind));
+        let has = |kind| {
+            main_package
+                .targets
+                .iter()
+                .any(|it| it.kind.contains(&kind))
+        };
         let target_kind = match target_kind {
-            TargetKind::Bin if !has(TargetKind::Bin) && has(TargetKind::CDyLib) => TargetKind::CDyLib,
+            TargetKind::Bin if !has(TargetKind::Bin) && has(TargetKind::CDyLib) => {
+                TargetKind::CDyLib
+            }
             kind => kind,
         };
 
@@ -1169,7 +1176,10 @@ impl BuildRequest {
                     );
                     android_hosts.record(&artifact);
                     let library = (artifact.target.name == self.executable_name()
-                        && artifact.target.kind.contains(&cargo_metadata::TargetKind::CDyLib))
+                        && artifact
+                            .target
+                            .kind
+                            .contains(&cargo_metadata::TargetKind::CDyLib))
                     .then(|| artifact.filenames.first().cloned())
                     .flatten();
                     output_location = artifact.executable.or(library).map(Into::into);
@@ -1471,7 +1481,8 @@ impl BuildRequest {
     ) -> Result<AppManifest> {
         use super::assets::extract_symbols_from_file;
 
-        let skip_assets = self.skip_assets;
+        // The app's own package holds its assets.
+        let skip_assets = self.skip_assets || external_app().is_some();
         let needs_android_artifacts =
             self.bundle == BundleFormat::Android && external_app().is_none();
         let needs_swift_packages = matches!(self.bundle, BundleFormat::Ios | BundleFormat::MacOS);
@@ -2537,7 +2548,7 @@ impl BuildRequest {
                             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                                 workspace_rustc_args
                                     .rustc_args
-                                    .insert(stem.to_string(), args);
+                                    .insert(stem.to_string(), Arc::new(args));
                             }
                         }
                     }
@@ -3026,61 +3037,49 @@ impl BuildRequest {
     /// as a dependency. Used for cascade detection — when a dep's public symbols change,
     /// its dependents need recompilation too.
     pub(crate) fn workspace_dependents_of(&self, crate_name: &str) -> Vec<String> {
-        let krates = &self.workspace.krates;
-
-        // Find the NodeId for the target crate
-        let target_nid = krates.workspace_members().find_map(|member| {
-            if let krates::Node::Krate { id, krate, .. } = member {
-                if krate.name.replace('-', "_") == crate_name {
-                    return krates.nid_for_kid(id);
-                }
-            }
-            None
-        });
-
-        let Some(target_nid) = target_nid else {
-            return Vec::new();
-        };
-
-        // Use krates' direct_dependents to find reverse deps, filter to workspace members
-        let workspace_names: HashSet<String> = krates
-            .workspace_members()
-            .filter_map(|m| {
-                if let krates::Node::Krate { krate, .. } = m {
-                    Some(krate.name.replace('-', "_"))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        krates
-            .direct_dependents(target_nid)
-            .into_iter()
-            // Dev-dependencies are never linked into the binary being patched. Following them
-            // adds replay edges that do not exist — and cycles, since a crate's tests commonly
-            // use a workspace crate that depends on it.
-            .filter(|dep| {
-                !matches!(
-                    krates.graph()[dep.edge_id],
-                    krates::Edge::Dep {
-                        kind: krates::DepKind::Dev,
-                        ..
-                    } | krates::Edge::DepFeature {
-                        kind: krates::DepKind::Dev,
-                        ..
+        let dependents = self.workspace.dependents.get_or_init(|| {
+            let krates = &self.workspace.krates;
+            let name = |krate: &krates::cm::Package| krate.name.replace('-', "_");
+            let members: Vec<_> = krates
+                .workspace_members()
+                .filter_map(|member| match member {
+                    krates::Node::Krate { id, krate, .. } => {
+                        Some((name(krate), krates.nid_for_kid(id)?))
                     }
-                )
-            })
-            .filter_map(|dep| {
-                let name = dep.krate.name.replace('-', "_");
-                if workspace_names.contains(&name) {
-                    Some(name)
-                } else {
-                    None
-                }
-            })
-            .collect()
+                    _ => None,
+                })
+                .collect();
+            let names: HashSet<&String> = members.iter().map(|(name, _)| name).collect();
+            // Use krates' direct_dependents to find reverse deps, filter to workspace members
+            let of = |at| {
+                krates
+                    .direct_dependents(at)
+                    .into_iter()
+                    // Dev-dependencies are never linked into the binary being patched. Following them
+                    // adds replay edges that do not exist — and cycles, since a crate's tests commonly
+                    // use a workspace crate that depends on it.
+                    .filter(|dep| {
+                        !matches!(
+                            krates.graph()[dep.edge_id],
+                            krates::Edge::Dep {
+                                kind: krates::DepKind::Dev,
+                                ..
+                            } | krates::Edge::DepFeature {
+                                kind: krates::DepKind::Dev,
+                                ..
+                            }
+                        )
+                    })
+                    .map(|dep| name(dep.krate))
+                    .filter(|name| names.contains(name))
+                    .collect::<Vec<_>>()
+            };
+            members
+                .iter()
+                .map(|(name, at)| (name.clone(), of(*at)))
+                .collect()
+        });
+        dependents.get(crate_name).cloned().unwrap_or_default()
     }
 
     /// Get the folder where Apple Widget Extensions (.appex bundles) are installed.

@@ -11,7 +11,8 @@ use std::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceRustcArgs {
     pub link_args: Vec<String>,
-    pub rustc_args: HashMap<String, RustcArgs>,
+    /// Shared: every patch hands them around, and a large workspace has millions of them.
+    pub rustc_args: HashMap<String, std::sync::Arc<RustcArgs>>,
 }
 
 impl WorkspaceRustcArgs {
@@ -28,6 +29,7 @@ impl WorkspaceRustcArgs {
         self.rustc_args
             .get(&format!("{crate_name}.lib"))
             .or_else(|| self.rustc_args.get(&format!("{crate_name}.bin")))
+            .map(|args| &**args)
     }
 }
 

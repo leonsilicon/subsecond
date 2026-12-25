@@ -75,11 +75,11 @@ impl HotpatchTip {
         let mut workspace_rustc_args = WorkspaceRustcArgs::new(link_args);
         workspace_rustc_args.rustc_args.insert(
             format!("{tip_crate_name}.bin"),
-            crate::RustcArgs {
+            Arc::new(crate::RustcArgs {
                 args: rustc_args,
                 envs: rustc_envs,
                 cwd,
-            },
+            }),
         );
 
         let mode = BuildMode::Thin {
