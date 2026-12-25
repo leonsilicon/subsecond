@@ -3,7 +3,8 @@
 //! rustc loads the metadata of every crate below the one it compiles, for a crate near the top more than a thousand
 //! files, and asks the system for the real path of each: one lookup for every folder on the way. Cargo keeps each crate
 //! in a folder of its own, about ten deep. That is a fifth of such a compile, and most of it while other builds keep the
-//! disk busy. Hard links in one folder are the same files a few lookups away.
+//! disk busy. Hard links in one folder are the same files a few lookups away. A build on another disk than that folder
+//! can't be linked to, so its crates are copied once.
 
 use crate::RustcArgs;
 use anyhow::{Context, Result};
@@ -45,10 +46,11 @@ impl NearCrates {
 
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir(&folder)?;
-        // Two crates of one name would fail here, and then every compile looks where cargo said.
+        // Where two crates have one name, every compile looks where cargo said.
         files.par_iter().try_for_each(|file| {
-            std::fs::hard_link(file, folder.join(file.file_name().unwrap()))
-                .with_context(|| format!("Failed to link {file:?}"))
+            let near = folder.join(file.file_name().unwrap());
+            anyhow::ensure!(!near.exists(), "Two crates are called {near:?}");
+            link_or_copy(file, &near)
         })?;
         Ok(Self { folder, of })
     }
@@ -67,7 +69,7 @@ impl NearCrates {
         for file in files {
             let link = self.folder.join(file.file_name().unwrap());
             let _ = std::fs::remove_file(&link);
-            std::fs::hard_link(&file, &link)?;
+            link_or_copy(&file, &link)?;
         }
         Ok(())
     }
@@ -101,6 +103,13 @@ impl NearCrates {
         out.extend(["-L".into(), format!("dependency={}", self.folder.display())]);
         out
     }
+}
+
+fn link_or_copy(file: &Path, near: &Path) -> Result<()> {
+    if std::fs::hard_link(file, near).is_err() {
+        std::fs::copy(file, near).with_context(|| format!("Failed to copy {file:?}"))?;
+    }
+    Ok(())
 }
 
 /// `[options:]name=path`, split at the path.
