@@ -966,19 +966,13 @@ impl AppBuilder {
                 .status()
                 .await
                 .is_ok_and(|it| it.success());
-            let sent = std::time::Instant::now();
-            jump_table.lib = self
-                .copy_file_to_android_tmp(
-                    if stripped { &small } else { &new },
-                    &(PathBuf::from(new.file_name().unwrap())),
-                )
-                .await?;
-            tracing::debug!(
-                "Sent {} KB to the device in {:?}",
-                small.metadata().map_or(0, |it| it.len() / 1024),
-                sent.elapsed()
-            );
-            _ = std::fs::remove_file(small);
+            let small = if stripped { small } else { new.clone() };
+            jump_table.lib = if super::external_app().is_some() {
+                small
+            } else {
+                self.copy_file_to_android_tmp(&small, &(PathBuf::from(new.file_name().unwrap())))
+                    .await?
+            };
         }
 
         let changed_files = match &res.mode {

@@ -70,6 +70,39 @@ pub(crate) struct ConnectedWsClient {
     pid: Option<u32>,
 }
 
+/// A patch with its library in it, for an app on a device that shares no files with this one: the message's length, the
+/// message and the library, compressed together. One message on an open connection needs no answer from the device,
+/// where `adb push` needs several.
+fn with_library(msg: &DevserverMsg) -> Option<Message> {
+    let DevserverMsg::HotReload(HotReloadMsg {
+        jump_table: Some(table),
+        ..
+    }) = msg
+    else {
+        return None;
+    };
+    crate::external_app()?;
+    let library = match std::fs::read(&table.lib) {
+        Ok(library) => library,
+        Err(err) => {
+            tracing::error!("Failed to read the patch {:?}: {err}", table.lib);
+            return None;
+        }
+    };
+    let json = serde_json::to_vec(msg).ok()?;
+    let mut bytes = (json.len() as u32).to_le_bytes().to_vec();
+    bytes.extend(&json);
+    bytes.extend(&library);
+    let packed = lz4_flex::compress_prepend_size(&bytes);
+    tracing::debug!(
+        "Sending a patch of {} KB: {} KB of library and {} KB of table",
+        packed.len() / 1024,
+        library.len() / 1024,
+        json.len() / 1024
+    );
+    Some(Message::Binary(packed.into()))
+}
+
 impl WebServer {
     pub const SELF_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 
@@ -367,10 +400,12 @@ impl WebServer {
 
     /// Sends a devserver message to all connected clients.
     async fn send_devserver_message_to_all(&mut self, msg: DevserverMsg) {
+        let message = with_library(&msg)
+            .unwrap_or_else(|| Message::Text(serde_json::to_string(&msg).unwrap().into()));
         for socket in self.hot_reload_sockets.iter_mut() {
             if let Err(err) = socket
                 .socket
-                .send(Message::Text(serde_json::to_string(&msg).unwrap().into()))
+                .send(message.clone())
                 .await
             {
                 tracing::warn!(

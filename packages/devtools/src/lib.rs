@@ -121,6 +121,12 @@ pub fn connect_at(endpoint: String, mut callback: impl FnMut(DevserverMsg) + Sen
                         tracing::warn!("Failed to deserialize devserver message: {err}");
                     }
                 },
+                #[cfg(target_os = "android")]
+                Ok(tungstenite::Message::Binary(packed)) => match unpack(&packed) {
+                    // The callback loads the library, so its file is open until then.
+                    Ok((msg, _library)) => callback(msg),
+                    Err(err) => tracing::warn!("Failed to unpack a patch: {err}"),
+                },
                 Ok(_) => {}
                 Err(tungstenite::Error::ConnectionClosed) => {
                     tracing::debug!("Devserver websocket closed");
@@ -135,6 +141,31 @@ pub fn connect_at(endpoint: String, mut callback: impl FnMut(DevserverMsg) + Sen
             }
         }
     });
+}
+
+/// A patch that came with its library, which is put in a file of this process's own.
+#[cfg(target_os = "android")]
+fn unpack(packed: &[u8]) -> Result<(DevserverMsg, std::fs::File), Box<dyn std::error::Error>> {
+    use std::{io::Write, os::fd::FromRawFd};
+
+    let bytes = lz4_flex::decompress_size_prepended(packed)?;
+    let (length, rest) = bytes.split_first_chunk::<4>().ok_or("too short")?;
+    let (json, library) = rest
+        .split_at_checked(u32::from_le_bytes(*length) as usize)
+        .ok_or("too short")?;
+    let mut msg: DevserverMsg = serde_json::from_slice(json)?;
+    let fd = unsafe { libc::memfd_create(c"patch".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(library)?;
+    if let DevserverMsg::HotReload(msg) = &mut msg
+        && let Some(table) = &mut msg.jump_table
+    {
+        table.lib = format!("/proc/self/fd/{fd}").into();
+    }
+    Ok((msg, file))
 }
 
 /// Run this asynchronous future to completion.
