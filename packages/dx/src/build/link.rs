@@ -528,7 +528,7 @@ impl BuildRequest {
     }
 
     /// The crates and every workspace crate that depends on them, however indirectly.
-    fn workspace_dependents_closure<'a>(
+    pub(crate) fn workspace_dependents_closure<'a>(
         &self,
         crates: impl Iterator<Item = &'a String>,
     ) -> HashSet<String> {

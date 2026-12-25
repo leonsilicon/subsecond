@@ -1533,7 +1533,13 @@ impl AppServer {
         }
         let mut scope = PatchScope::default();
         for (name, paths) in changed {
-            match self.edit_reach(&name, &paths) {
+            let started = std::time::Instant::now();
+            let reach = self.edit_reach(&name, &paths);
+            tracing::debug!(
+                "{name}: found what the edit reaches in {:?}",
+                started.elapsed()
+            );
+            match reach {
                 Some(Reach::Home) => {
                     scope.bodies.insert(name);
                 }
@@ -1564,17 +1570,25 @@ impl AppServer {
         {
             return Some(Reach::Home);
         }
-        // Whether others see an item depends on what the rest of the crate, and other crates, do with it.
+        // Whether others see an item depends on what the rest of the crate, and the crates that can use it, do with it.
+        let dependents = self
+            .client
+            .build
+            .workspace_dependents_closure([crate_name.to_string()].iter());
+        let folders = self.workspace_crate_folders();
         let mut others = vec![];
         for (path, file) in &self.file_map {
             if paths.contains(&path) || path.extension().is_none_or(|it| it != "rs") {
                 continue;
             }
-            if self.file_to_workspace_crate(path).as_deref() == Some(crate_name) {
+            let Some(owner) = path.ancestors().find_map(|it| folders.get(it)) else {
+                continue;
+            };
+            if owner == crate_name {
                 let file = syn::parse_file(&file.contents).ok()?;
                 old.push(file.clone());
                 new.push(file);
-            } else {
+            } else if dependents.contains(owner) {
                 others.push(file.most_recent.as_ref().unwrap_or(&file.contents));
             }
         }
@@ -1592,26 +1606,23 @@ impl AppServer {
     ///
     /// Finds the workspace member whose crate directory is the longest prefix of the file path.
     fn file_to_workspace_crate(&self, file: &Path) -> Option<String> {
-        let mut best_match: Option<(String, usize)> = None;
+        let folders = self.workspace_crate_folders();
+        file.ancestors().find_map(|it| folders.get(it)).cloned()
+    }
 
-        for member in self.workspace.krates.workspace_members() {
-            if let krates::Node::Krate { krate, .. } = member {
-                let Some(crate_dir) = krate.manifest_path.parent() else {
-                    continue;
-                };
-                if let Ok(relative) = file.strip_prefix(crate_dir.as_std_path()) {
-                    let depth = relative.components().count();
-                    let is_better = best_match
-                        .as_ref()
-                        .is_none_or(|(_, best_depth)| depth < *best_depth);
-                    if is_better {
-                        best_match = Some((krate.name.replace('-', "_"), depth));
-                    }
-                }
-            }
-        }
-
-        best_match.map(|(name, _)| name)
+    /// The folder of each workspace crate. A file belongs to the nearest one above it.
+    fn workspace_crate_folders(&self) -> HashMap<&Path, String> {
+        self.workspace
+            .krates
+            .workspace_members()
+            .filter_map(|member| match member {
+                krates::Node::Krate { krate, .. } => Some((
+                    krate.manifest_path.parent()?.as_std_path(),
+                    krate.name.replace('-', "_"),
+                )),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Check if this is a fullstack build. This means that there is an additional build with the `server` platform.
