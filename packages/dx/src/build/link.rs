@@ -409,7 +409,9 @@ impl BuildRequest {
         // We dump its output directly into the patch exe location which is different than how rustc
         // does it since it uses llvm-objcopy into the `target/debug/` folder.
         ctx.profile_phase("Patch: Link");
+        let (linker, target) = without_ndk_script(linker);
         let res = Command::new(linker)
+            .args(target)
             .args(out_args)
             .env_clear()
             .envs(command_envs)
@@ -2170,5 +2172,39 @@ mod tests {
 
         std::fs::write(&archive, b"!<arch>\n").unwrap();
         assert!(cached_archive_has_contents(&archive));
+    }
+}
+
+/// The NDK's `aarch64-linux-android34-clang` is a shell script that runs the `clang` beside it for that target. This is what
+/// it runs, without the time a shell takes to start.
+fn without_ndk_script(linker: PathBuf) -> (PathBuf, Option<String>) {
+    let clang = linker.with_file_name("clang");
+    let target = linker
+        .file_name()
+        .and_then(|name| name.to_str()?.strip_suffix("-clang"))
+        .filter(|target| target.contains("-linux-android") && clang.exists())
+        .map(|target| format!("--target={target}"));
+    match target {
+        Some(target) => (clang, Some(target)),
+        None => (linker, None),
+    }
+}
+
+#[cfg(test)]
+mod ndk_script_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_ndks_script_is_replaced() {
+        let bin = std::env::temp_dir().join(format!("dx-ndk-script-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("aarch64-linux-android34-clang");
+        assert_eq!(without_ndk_script(script.clone()), (script.clone(), None));
+        std::fs::write(bin.join("clang"), "").unwrap();
+        let target = Some("--target=aarch64-linux-android34".to_string());
+        assert_eq!(without_ndk_script(script), (bin.join("clang"), target));
+        let cc = bin.join("cc");
+        assert_eq!(without_ndk_script(cc.clone()), (cc, None));
+        std::fs::remove_dir_all(&bin).unwrap();
     }
 }

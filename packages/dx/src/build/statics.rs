@@ -49,8 +49,9 @@ pub(crate) fn adopt(
     let (text, count) = statics.leave(&std::fs::read_to_string(&ir)?)?;
     if count > 0 {
         std::fs::write(&ir, text)?;
+        // rustc has optimised the module already, and generates code at this level for `opt-level = 1`.
         run(Command::new(tools.join("llc"))
-            .args(["-O2", "-filetype=obj", "-relocation-model=pic"])
+            .args(["-O1", "-filetype=obj", "-relocation-model=pic"])
             .arg(&ir)
             .arg("-o")
             .arg(out))?;
