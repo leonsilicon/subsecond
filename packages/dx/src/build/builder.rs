@@ -958,7 +958,12 @@ impl AppBuilder {
         if self.build.bundle == BundleFormat::Android {
             // The device needs no symbol names: the jump table is made here. A smaller patch arrives sooner.
             let small = new.with_extension("stripped.so");
-            let strip = self.build.workspace.android_tools()?.ar_path().with_file_name("llvm-strip");
+            let strip = self
+                .build
+                .workspace
+                .android_tools()?
+                .android_tools_dir()
+                .join("llvm-strip");
             let stripped = Command::new(strip)
                 .arg("--strip-unneeded")
                 .arg("-o")

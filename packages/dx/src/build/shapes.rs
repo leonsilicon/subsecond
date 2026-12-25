@@ -62,7 +62,7 @@ fn shapes(file: &syn::File) -> HashMap<(Kind, String), String> {
 }
 
 fn collect(path: &str, items: &[syn::Item], shapes: &mut HashMap<(Kind, String), String>) {
-    let mut add = |kind, name: &syn::Ident, shape| {
+    let mut add = |kind: Kind, name: &syn::Ident, shape: &str| {
         // An item and its variant for another platform share a name.
         let all: &mut String = shapes.entry((kind, format!("{path}{name}"))).or_default();
         all.push_str(shape);

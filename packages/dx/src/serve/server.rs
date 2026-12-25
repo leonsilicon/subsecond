@@ -403,11 +403,7 @@ impl WebServer {
         let message = with_library(&msg)
             .unwrap_or_else(|| Message::Text(serde_json::to_string(&msg).unwrap().into()));
         for socket in self.hot_reload_sockets.iter_mut() {
-            if let Err(err) = socket
-                .socket
-                .send(message.clone())
-                .await
-            {
+            if let Err(err) = socket.socket.send(message.clone()).await {
                 tracing::warn!(
                     "Failed to send devserver message to client (build_id: {:?}, pid: {:?}): {err}",
                     socket.build_id,
