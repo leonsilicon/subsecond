@@ -55,6 +55,10 @@ impl NearCrates {
         Ok(Self { folder, of })
     }
 
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        super::files_in(&self.folder, 0)
+    }
+
     /// Links a crate's files again, after a compile replaced them in cargo's folder.
     pub(crate) fn renew(&self, dir: &Path) -> Result<()> {
         if !self.of.contains(dir) {

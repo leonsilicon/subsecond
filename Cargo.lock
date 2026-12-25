@@ -3193,6 +3193,7 @@ dependencies = [
  "lz4_flex",
  "manganis",
  "manganis-core",
+ "memmap2",
  "mimalloc",
  "notify",
  "nucleo",

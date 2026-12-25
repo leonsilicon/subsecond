@@ -236,6 +236,11 @@ impl BuildRequest {
                 .with_context(|| format!("Failed to compile workspace crate '{name}'"))
         });
         futures_util::future::try_join_all(side_builds).await?;
+        for name in replayed_crates.iter().chain(&side_crates) {
+            if let Some(args) = workspace_rustc_args.replay_args(name) {
+                session.held.hold(name, &incremental_files(args));
+            }
+        }
         session.sides.extend(side_crates);
         session.additions = additions;
 
@@ -700,17 +705,41 @@ impl BuildRequest {
         let mut session = cache.session.lock().await;
         if session.near.is_none() {
             let folder = super::near_folder(&self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?);
+            let args_of_rustc = args;
             let args = workspace_rustc_args.rustc_args.iter();
             let args = args.filter_map(|(key, args)| key.ends_with(".lib").then_some(&**args));
             match tokio::task::block_in_place(|| super::NearCrates::gather(folder, args)) {
                 Ok(near) => session.near = Some(near),
                 Err(err) => tracing::debug!("The crates stay where cargo put them: {err:#}"),
             }
+            tokio::task::block_in_place(|| self.hold_what_patches_read(&mut session, args_of_rustc))?;
         }
         if !session.sides.contains(name) {
             let (near, side) = (session.near.as_ref(), self.side_dir(name));
             self.compile_dep_crate(ctx, name, args, &side, &[], near, || {})
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// The compiler, the linker and the crates stay in memory until the session ends.
+    fn hold_what_patches_read(
+        &self,
+        session: &mut super::PatchSession,
+        rustc_args: &RustcArgs,
+    ) -> Result<()> {
+        let mut tools = vec![PathBuf::from(&rustc_args.args[0])];
+        let sysroot = &self.workspace.sysroot;
+        tools.extend(super::files_in(&sysroot.join("lib"), 0));
+        let std = sysroot.join("lib/rustlib").join(self.triple.to_string());
+        tools.extend(super::files_in(&std.join("lib"), 0));
+        tools.extend(super::files_in(&super::statics::llvm_tools(sysroot), 0));
+        let (linker, _) = without_ndk_script(self.select_linker()?);
+        tools.push(linker.with_file_name("ld.lld"));
+        tools.push(linker);
+        session.held.hold("tools", &tools);
+        if let Some(near) = &session.near {
+            session.held.hold("crates", &near.files());
         }
         Ok(())
     }
@@ -726,6 +755,9 @@ impl BuildRequest {
         let renewed = self
             .stages(workspace_rustc_args, compiled)
             .and_then(|stages| stages.iter().try_for_each(|(cargos, _)| near.renew(cargos)));
+        if !compiled.is_empty() {
+            session.held.hold("crates", &near.files());
+        }
         if let Err(err) = renewed {
             tracing::debug!("The crates are loaded from where cargo put them: {err:#}");
             session.near = None;
@@ -2128,6 +2160,28 @@ fn real_sources(mut info: RustcDepInfo, link: &Path, cwd: &Path) -> Vec<PathBuf>
 
 /// Whether rustc compiles the crate incrementally. When it doesn't, an optimised crate's metadata also carries facts
 /// it deduced from function bodies, which dependents are compiled by.
+/// What the last compile of a crate left for the next one.
+fn incremental_files(rustc_args: &RustcArgs) -> Vec<PathBuf> {
+    let value = |flag: &str| {
+        let args = rustc_args.args.iter();
+        args.filter_map(|arg| arg.trim_start_matches("-C").strip_prefix(flag))
+            .next()
+    };
+    let named = rustc_args.args.iter().position(|arg| arg == "--crate-name");
+    let name = named.and_then(|at| rustc_args.args.get(at + 1));
+    let (Some(dir), Some(name)) = (value("incremental="), name) else {
+        return vec![];
+    };
+    let prefix = format!("{name}-");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .flat_map(|entry| super::files_in(&entry.path(), 1))
+        .collect()
+}
+
 fn is_incremental(rustc_args: &RustcArgs) -> bool {
     rustc_args
         .args
