@@ -212,6 +212,12 @@ impl BuildRequest {
             .cloned()
             .collect();
         tracing::debug!("replaying crates: {replayed_crates:?}, on their own: {side_crates:?}");
+        if !self.is_wasm_or_wasi() {
+            let tools = self.patch_tools(cache);
+            for (name, rlib) in self.rlibs_by_crate(workspace_rustc_args, &linked_crates)? {
+                session.keep_base(&tools, &name, &rlib)?;
+            }
+        }
         super::keep_first(&mut session.before, scope.before.clone());
         self.mirror_sources(&session.before)?;
         self.replay_crates(ctx, workspace_rustc_args, &replayed_crates)
@@ -312,26 +318,27 @@ impl BuildRequest {
                 }
             }
 
-            let archives = workspace_rlibs
-                .iter()
-                .map(|rlib| session.archive(&tools, rlib))
-                .collect::<Result<Vec<_>>>()?;
+            let mut units = vec![];
+            for rlib in &workspace_rlibs {
+                units.extend(session.archive(&tools, rlib)?.units);
+            }
             let tip = session.tip.as_ref().context("The tip was just compiled")?;
 
             ctx.profile_phase("Patch: Stub");
-            let units = tip
-                .units
-                .iter()
-                .chain(archives.iter().flat_map(|archive| &archive.units));
+            let in_program = |name: &str| {
+                let symbol = cache.symbol_table.get(name);
+                symbol.is_some_and(|symbol| !symbol.is_undefined)
+            };
+            let needed = session.needed(&tip.units, &units, in_program);
+            tracing::debug!("the patch holds {} of {} units", needed.len(), units.len() + tip.units.len());
             let stub_bytes = crate::build::create_undefined_symbol_stub(
                 cache,
-                super::missing_symbols(units),
+                super::missing_symbols(needed.iter()),
                 &self.triple,
                 *aslr_reference,
             )?;
 
-            object_files = tip.units.iter().map(|unit| unit.path.clone()).collect();
-            object_files.extend(archives.into_iter().map(|archive| archive.path));
+            object_files = needed.iter().map(|unit| unit.path.clone()).collect();
 
             // Keep stub.o in the per-run session cache so concurrent sessions can't clobber it.
             let patch_file = self.session_cache_dir().join("stub.o");
@@ -341,7 +348,9 @@ impl BuildRequest {
             // Add the dylibs/sos to the linker args
             // Make sure to use the one in the bundle, not the ones in the target dir or system.
             for arg in &artifacts.workspace_rustc.link_args {
-                if arg.ends_with(".dylib") || arg.ends_with(".so") {
+                // The names of an app that another build packages are settings (`-Wl,-soname,…`) and its own library, whose
+                // functions the stub already holds.
+                if super::external_app().is_none() && (arg.ends_with(".dylib") || arg.ends_with(".so")) {
                     let path = PathBuf::from(arg);
                     dylibs.push(self.frameworks_folder().join(path.file_name().unwrap()));
                 }
@@ -368,6 +377,12 @@ impl BuildRequest {
                 .map(Into::into),
         );
         out_args.extend(out_arg.iter().map(Into::into));
+        if self.triple.environment == target_lexicon::Environment::Android {
+            // The names of everything a patch holds take more room than its code, and only `main` is looked up by name.
+            let exports = self.session_cache_dir().join("exports.map");
+            std::fs::write(&exports, "{ global: main; local: *; };\n")?;
+            out_args.push(format!("-Wl,--version-script={}", exports.display()).into());
+        }
 
         if cfg!(windows) {
             let cmd_contents: String = out_args
@@ -642,7 +657,7 @@ impl BuildRequest {
             let mut session = cache.session.lock().await;
             for (name, rlib) in rlibs {
                 if !session.sides.contains(&name) {
-                    tokio::task::block_in_place(|| session.archive(&tools, &rlib))?;
+                    tokio::task::block_in_place(|| session.keep_base(&tools, &name, &rlib))?;
                 }
             }
         }

@@ -91,6 +91,9 @@ pub struct HotpatchModuleCache {
     /// The statics a patch leaves to the program.
     pub statics: super::statics::ProgramStatics,
 
+    /// The symbols the newest patch only refers to.
+    pub stubbed: std::sync::Mutex<HashSet<String>>,
+
     /// What the patches of this program share.
     pub session: Arc<tokio::sync::Mutex<super::PatchSession>>,
 }
@@ -451,8 +454,12 @@ pub fn create_native_jump_table(
         .map(|s| (s.name(), s.address()))
         .collect::<HashMap<_, _>>();
 
+    // What the patch leaves to the program stays where it is.
+    let stubbed = cache.stubbed.lock().unwrap();
     for (new_name, new_addr) in new_name_to_addr.iter() {
-        if let Some(old_addr) = old_name_to_addr.get(*new_name) {
+        if let Some(old_addr) = old_name_to_addr.get(*new_name)
+            && !stubbed.contains(*new_name)
+        {
             map.insert(old_addr.address, *new_addr);
         }
     }
@@ -988,6 +995,7 @@ pub fn create_undefined_symbol_stub(
     // we need to assemble a PLT/GOT so direct calls to the patch symbols work
     // for each symbol we either write the address directly (as a symbol) or create a PLT/GOT entry
     let text_section = obj.section_id(StandardSection::Text);
+    *cache.stubbed.lock().unwrap() = undefined_symbols.iter().cloned().collect();
     for name in undefined_symbols {
         let Some(sym) = cache
             .symbol_table

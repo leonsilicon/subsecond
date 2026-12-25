@@ -4,7 +4,7 @@
 //! Everything else (the tip's objects, the units whose statics were left to the program, each crate's archive and
 //! symbols) is kept here, for as long as the fat build it belongs to.
 
-use super::statics::{self, write_archive};
+use super::statics;
 use super::{Additions, HotpatchModuleCache};
 use crate::BuildArtifacts;
 use anyhow::{Context, Result};
@@ -73,6 +73,9 @@ pub struct PatchSession {
     pub tip: Option<Tip>,
     units: HashMap<u64, Arc<Unit>>,
     archives: HashMap<PathBuf, Archive>,
+    /// The units the running program was linked from, and the crates they are known of.
+    base: HashSet<u64>,
+    based: HashSet<String>,
 }
 
 pub struct Tip {
@@ -82,16 +85,16 @@ pub struct Tip {
 
 /// An object ready to link into a patch.
 pub struct Unit {
+    id: u64,
     pub path: PathBuf,
     pub undefined: Vec<String>,
     pub defined: Vec<String>,
 }
 
-/// A crate's units, archived for the linker.
+/// A crate's units.
 #[derive(Clone)]
 pub struct Archive {
     source: (u64, SystemTime),
-    pub path: PathBuf,
     pub units: Vec<Arc<Unit>>,
 }
 
@@ -99,7 +102,7 @@ pub struct Tools<'a> {
     pub cache: &'a HotpatchModuleCache,
     pub triple: &'a Triple,
     pub llvm: PathBuf,
-    /// Where the units and archives go.
+    /// Where the units go.
     pub dir: PathBuf,
 }
 
@@ -113,7 +116,17 @@ impl PatchSession {
         self.process(tools, objects)
     }
 
-    /// The rlib's units in an archive of their own, reusing it while the rlib stays as it is.
+    /// Remember a crate's units as the running program has them. Call before the crate is first compiled again.
+    pub fn keep_base(&mut self, tools: &Tools, name: &str, rlib: &Path) -> Result<()> {
+        if !self.based.contains(name) {
+            let units = self.archive(tools, rlib)?.units;
+            self.base.extend(units.iter().map(|unit| unit.id));
+            self.based.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    /// The rlib's units, reusing them while the rlib stays as it is.
     pub fn archive(&mut self, tools: &Tools, rlib: &Path) -> Result<Archive> {
         let metadata = rlib.metadata()?;
         let source = (metadata.len(), metadata.modified()?);
@@ -142,16 +155,7 @@ impl PatchSession {
         }
 
         let units = self.process(tools, objects)?;
-        let mut hasher = DefaultHasher::new();
-        rlib.hash(&mut hasher);
-        let path = tools.dir.join(format!("{:016x}.a", hasher.finish()));
-        let members: Vec<_> = units.iter().map(|unit| unit.path.clone()).collect();
-        write_archive(&tools.llvm, tools.triple, &path, &members)?;
-        let archive = Archive {
-            source,
-            path,
-            units,
-        };
+        let archive = Archive { source, units };
         self.archives.insert(rlib.to_path_buf(), archive.clone());
         Ok(archive)
     }
@@ -202,10 +206,60 @@ impl Unit {
             }
         }
         Ok(Self {
+            id,
             path,
             undefined,
             defined,
         })
+    }
+}
+
+impl PatchSession {
+    /// The units a patch needs: `tip`, and of the crates' `units` those the running program doesn't have, those that lead
+    /// to them, and those with something no other place has. The rest stays in the program, which the patch calls.
+    pub fn needed(
+        &self,
+        tip: &[Arc<Unit>],
+        units: &[Arc<Unit>],
+        in_program: impl Fn(&str) -> bool,
+    ) -> Vec<Arc<Unit>> {
+        let (mut definers, mut users) = (HashMap::new(), HashMap::new());
+        for (at, unit) in units.iter().enumerate() {
+            for name in &unit.defined {
+                definers
+                    .entry(name.as_str())
+                    .or_insert_with(Vec::new)
+                    .push(at);
+            }
+            for name in &unit.undefined {
+                users.entry(name.as_str()).or_insert_with(Vec::new).push(at);
+            }
+        }
+        let mut needed = vec![false; units.len()];
+        let mut next: Vec<usize> = vec![];
+        // The program holds the tip's callees, unless they are new.
+        for name in tip.iter().flat_map(|unit| &unit.undefined) {
+            if !in_program(name) {
+                next.extend(definers.get(name.as_str()).into_iter().flatten());
+            }
+        }
+        next.extend((0..units.len()).filter(|at| !self.base.contains(&units[*at].id)));
+        while let Some(at) = next.pop() {
+            if std::mem::replace(&mut needed[at], true) {
+                continue;
+            }
+            for name in &units[at].defined {
+                next.extend(users.get(name.as_str()).into_iter().flatten());
+            }
+            for name in units[at].undefined.iter().filter(|it| !in_program(it)) {
+                next.extend(definers.get(name.as_str()).into_iter().flatten());
+            }
+        }
+        let units = units.iter().zip(needed).filter(|(_, needed)| *needed);
+        tip.iter()
+            .chain(units.map(|(unit, _)| unit))
+            .cloned()
+            .collect()
     }
 }
 
@@ -222,4 +276,51 @@ pub fn missing_symbols<'a>(units: impl Iterator<Item = &'a Arc<Unit>> + Clone) -
     missing.sort_unstable();
     missing.dedup();
     missing.into_iter().map(String::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(id: u64, defined: &[&str], undefined: &[&str]) -> Arc<Unit> {
+        let names = |of: &[&str]| of.iter().map(|it| it.to_string()).collect();
+        Arc::new(Unit {
+            id,
+            path: PathBuf::from(id.to_string()),
+            undefined: names(undefined),
+            defined: names(defined),
+        })
+    }
+
+    fn needed(units: &[Arc<Unit>], base: &[u64], new: &[&str]) -> Vec<u64> {
+        let session = PatchSession {
+            base: base.iter().copied().collect(),
+            ..Default::default()
+        };
+        let tip = [unit(0, &["main"], &["frame"])];
+        let found = session.needed(&tip, units, |name| !new.contains(&name));
+        found.iter().map(|unit| unit.id).collect()
+    }
+
+    #[test]
+    fn a_patch_holds_what_leads_to_the_edit() {
+        let units = [
+            unit(1, &["frame"], &["cursor", "sound"]),
+            unit(20, &["cursor"], &["math"]),
+            unit(3, &["sound"], &["math"]),
+            unit(4, &["math"], &[]),
+        ];
+        assert_eq!(needed(&units, &[1, 2, 3, 4], &[]), [0, 1, 20]);
+        assert_eq!(needed(&units, &[1, 20, 3, 4], &[]), [0]);
+    }
+
+    #[test]
+    fn a_patch_holds_what_the_program_lacks() {
+        let units = [
+            unit(10, &["frame"], &["fresh"]),
+            unit(2, &["fresh"], &["math"]),
+            unit(3, &["math"], &[]),
+        ];
+        assert_eq!(needed(&units, &[1, 2, 3], &["fresh"]), [0, 10, 2]);
+    }
 }
