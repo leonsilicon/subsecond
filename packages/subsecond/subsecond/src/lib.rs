@@ -838,23 +838,30 @@ unsafe fn android_memmap_dlopen(file: &std::path::Path) -> Result<libloading::Li
     use memmap2::MmapAsRawDesc;
     use std::os::unix::prelude::{FromRawFd, IntoRawFd};
 
-    let contents = std::fs::read(file)
-        .map_err(|e| PatchError::AndroidMemfd(format!("Failed to read file: {}", e)))?;
-    let mut mfd = memfd::MemfdOptions::default()
-        .create("subsecond-patch")
-        .map_err(|e| PatchError::AndroidMemfd(format!("Failed to create memfd: {}", e)))?;
-    mfd.as_file()
-        .set_len(contents.len() as u64)
-        .map_err(|e| PatchError::AndroidMemfd(format!("Failed to set memfd length: {}", e)))?;
+    // A patch that came over the network is in a file of this process's own already (`dioxus-devtools`). Android lets
+    // the process load that file but not open it again by its path.
+    let received = file.to_str().and_then(|path| path.strip_prefix("/proc/self/fd/")?.parse().ok());
+    let raw_fd: std::os::fd::RawFd = if let Some(fd) = received {
+        fd
+    } else {
+        let contents = std::fs::read(file)
+            .map_err(|e| PatchError::AndroidMemfd(format!("Failed to read file: {}", e)))?;
+        let mut mfd = memfd::MemfdOptions::default()
+            .create("subsecond-patch")
+            .map_err(|e| PatchError::AndroidMemfd(format!("Failed to create memfd: {}", e)))?;
+        mfd.as_file()
+            .set_len(contents.len() as u64)
+            .map_err(|e| PatchError::AndroidMemfd(format!("Failed to set memfd length: {}", e)))?;
 
-    let raw_fd = mfd.into_raw_fd();
+        let raw_fd = mfd.into_raw_fd();
 
-    let mut map = unsafe { memmap2::MmapMut::map_mut(raw_fd) }
-        .map_err(|e| PatchError::AndroidMemfd(format!("Failed to map memfd: {}", e)))?;
-    map.copy_from_slice(&contents);
-    let map = map
-        .make_exec()
-        .map_err(|e| PatchError::AndroidMemfd(format!("Failed to make memfd executable: {}", e)))?;
+        let mut map = unsafe { memmap2::MmapMut::map_mut(raw_fd) }
+            .map_err(|e| PatchError::AndroidMemfd(format!("Failed to map memfd: {}", e)))?;
+        map.copy_from_slice(&contents);
+        map.make_exec()
+            .map_err(|e| PatchError::AndroidMemfd(format!("Failed to make memfd executable: {}", e)))?;
+        raw_fd
+    };
 
     let filename = c"/subsecond-patch";
 
