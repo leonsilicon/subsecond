@@ -219,12 +219,25 @@ pub(crate) fn sizes_an_array(code: &str, name: &str) -> bool {
         }
         // `[T; …NAME`, with nothing closed in between.
         before.rfind(';').is_some_and(|end| {
-            !before[end..].contains([']', '}', '{', '=']) && {
-                let open = before[..end].rfind('[');
-                open.is_some_and(|open| !before[open..end].contains(['{', '}', ';']))
-            }
+            !before[end..].contains([']', '}', '{', '=']) && ends_in_an_open_array(&before[..end])
         })
     })
+}
+
+/// Whether the code ends inside a `[` that it hasn't closed, with no statement in between.
+fn ends_in_an_open_array(code: &str) -> bool {
+    let mut closed = 0;
+    for it in code.chars().rev() {
+        match it {
+            ']' => closed += 1,
+            '[' if closed == 0 => return true,
+            '[' => closed -= 1,
+            '{' | '}' => return false,
+            ';' if closed == 0 => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn tokens(it: &impl ToTokens) -> String {
@@ -294,6 +307,11 @@ mod tests {
                 "trait T { fn a(&self); }",
                 "trait T { fn b(&self); fn a(&self); }",
                 "T",
+            ),
+            (
+                "const N: usize = 1; struct A { x: [[u8; 2]; N] }",
+                "const N: usize = 2; struct A { x: [[u8; 2]; N] }",
+                "N",
             ),
             (
                 "const N: usize = 1; struct A { x: [u8; N] }",
