@@ -1532,6 +1532,14 @@ impl AppServer {
             }
         }
         let mut scope = PatchScope::default();
+        for path in changed.values().flatten() {
+            if let (Some("rs"), Some(file)) = (
+                path.extension().and_then(|it| it.to_str()),
+                self.file_map.get(*path),
+            ) {
+                scope.before.insert((*path).clone(), file.contents.clone());
+            }
+        }
         for (name, paths) in changed {
             let started = std::time::Instant::now();
             let reach = self.edit_reach(&name, &paths);

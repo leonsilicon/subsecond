@@ -65,6 +65,8 @@ axum-extra = { workspace = true, features = ["typed-header"] }
 tower-http = { workspace = true, features = ["full"] }
 syn = { workspace = true, features = ["full", "visit", "visit-mut"] }
 quote = { workspace = true }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+similar = "2.7.0"
 
 walkdir = { workspace = true }
 dunce = { workspace = true }

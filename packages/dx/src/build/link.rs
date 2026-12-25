@@ -176,6 +176,9 @@ impl BuildRequest {
         };
         // A crate compiled after another gained something may use it, so it needs the other's new metadata. That
         // means compiling the other in place, along with whatever else was compiled against its old metadata.
+        let sources = crate::sources_link(&dunce::canonicalize(
+            self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?,
+        )?);
         let mut additions = session.additions.clone();
         super::merge_additions(&mut additions, scope.additions.clone());
         loop {
@@ -189,7 +192,7 @@ impl BuildRequest {
                     || edited.any(|it| {
                         workspace_rustc_args
                             .replay_args(it)
-                            .is_none_or(|args| uses(args, additions))
+                            .is_none_or(|args| uses(args, &sources, additions))
                     })
             });
             let Some(name) = used.map(|(name, _)| name.clone()) else {
@@ -209,6 +212,8 @@ impl BuildRequest {
             .cloned()
             .collect();
         tracing::debug!("replaying crates: {replayed_crates:?}, on their own: {side_crates:?}");
+        super::keep_first(&mut session.before, scope.before.clone());
+        self.mirror_sources(&session.before)?;
         self.replay_crates(ctx, workspace_rustc_args, &replayed_crates)
             .await?;
         for name in &replayed_crates {
@@ -421,6 +426,18 @@ impl BuildRequest {
             .context("Failed to write index.html")?;
 
         Ok(artifacts)
+    }
+
+    /// Have rustc read the edited files with the lines around each edit where the full build had them.
+    fn mirror_sources(&self, before: &HashMap<PathBuf, String>) -> Result<()> {
+        if !self.isolates_bodies() || before.is_empty() || !cfg!(unix) {
+            return Ok(());
+        }
+        let args_dir = dunce::canonicalize(self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?)?;
+        let mirror = args_dir.join("mirror");
+        super::update_mirror(&mirror, &self.workspace.workspace_root(), before)?;
+        crate::point_link(&crate::sources_link(&args_dir), &mirror)?;
+        Ok(())
     }
 
     /// Compile the crates in `order`, each as soon as the metadata of the ones it depends on is written.
@@ -653,6 +670,7 @@ impl BuildRequest {
                 .filter(|name| workspace_rustc_args.replay_args(name).is_some())
                 .collect();
             let order = self.workspace_hotpatch_replay_order(&compiled)?;
+            self.mirror_sources(&session.before)?;
 
             self.replay_crates(&ctx, workspace_rustc_args, &order)
                 .await?;
@@ -863,12 +881,6 @@ impl BuildRequest {
             std::fs::create_dir_all(out_dir)?;
         }
 
-        // The rustc cargo chose, not rustup's proxy, which would look the toolchain up again.
-        let mut cmd = Command::new(&rustc_args.args[0]);
-        cmd.kill_on_drop(true);
-        cmd.current_dir(rustc_args.cwd.clone());
-        cmd.env_clear();
-
         // Skip args[0] which is the rustc binary path captured by the wrapper.
         // We must also strip the dx linker override so replayed crates produce real outputs
         // instead of re-entering our no-link interception path.
@@ -917,95 +929,116 @@ impl BuildRequest {
             idx += 1;
         }
 
-        cmd.args(&replay_args);
+        let sources = crate::sources_link(&args_dir);
+        let entry_args = replay_args.clone();
+        let mut steady = self.isolates_bodies() && crate::steady_entry(&sources, &mut replay_args);
 
-        // Restore the captured environment, filtering out wrapper env vars and
-        // stale cargo jobserver vars to prevent recursive invocation and warnings.
-        let filtered_env_keys = [
-            "RUSTC_WORKSPACE_WRAPPER",
-            "RUSTC_WRAPPER",
-            DX_RUSTC_WRAPPER_ENV_VAR,
-            "CARGO_MAKEFLAGS",
-            "MAKEFLAGS",
-        ];
-        cmd.envs(
-            rustc_args
-                .envs
-                .iter()
-                .filter(|(k, _)| {
-                    !filtered_env_keys.contains(&k.as_str()) && !k.starts_with("DX_LINK")
-                })
-                .cloned(),
-        );
+        let diagnostics = loop {
+            // The rustc cargo chose, not rustup's proxy, which would look the toolchain up again.
+            let mut cmd = Command::new(&rustc_args.args[0]);
+            cmd.kill_on_drop(true);
+            cmd.current_dir(rustc_args.cwd.clone());
+            cmd.env_clear();
 
-        // Wasm hotpatches are linked as relocatable PIC modules, so replayed workspace crate
-        // compilations need to emit PIC-compatible objects too.
-        if self.is_wasm_or_wasi() {
-            cmd.arg("-Crelocation-model=pic");
-        } else if !self.isolates_bodies() {
-            // What `statics::adopt` rewrites. The wrapper already asked for it otherwise.
-            cmd.arg("--emit=llvm-bc");
-        }
+            cmd.args(&replay_args);
 
-        // Stream stdout/stderr and collect diagnostics/text lines. The captured rustc args
-        // include `--error-format=json-*`, so each diagnostic arrives as a single JSON line that
-        // parses into a `Diagnostic` with a pre-rendered string attached.
-        //
-        // We buffer rather than forward-as-we-go so that on failure the rendered diagnostics can
-        // be bundled into the `bail!` message — otherwise the "Build failed: ..." log lands
-        // *after* the streamed diagnostics in the TUI, making the error look detached from the
-        // output that explains it. On success we still forward everything, just after the child
-        // exits.
-        let mut child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Failed to spawn rustc replay")?;
+            // Restore the captured environment, filtering out wrapper env vars and
+            // stale cargo jobserver vars to prevent recursive invocation and warnings.
+            let filtered_env_keys = [
+                "RUSTC_WORKSPACE_WRAPPER",
+                "RUSTC_WRAPPER",
+                DX_RUSTC_WRAPPER_ENV_VAR,
+                "CARGO_MAKEFLAGS",
+                "MAKEFLAGS",
+            ];
+            cmd.envs(
+                rustc_args
+                    .envs
+                    .iter()
+                    .filter(|(k, _)| {
+                        !filtered_env_keys.contains(&k.as_str()) && !k.starts_with("DX_LINK")
+                    })
+                    .cloned(),
+            );
 
-        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
-
-        let mut diagnostics: Vec<Diagnostic> = vec![];
-        let started = std::time::Instant::now();
-
-        loop {
-            let line = tokio::select! {
-                Ok(Some(line)) = stdout.next_line() => line,
-                Ok(Some(line)) = stderr.next_line() => line,
-                else => break,
-            };
-
-            // Only Diagnostic-shaped JSON is interesting. Other rustc output (artifact/emit
-            // JSON lines, linker chatter, etc.) gets dropped — we don't want it polluting the
-            // bail message, and on success the replayed build shouldn't be surfacing it either.
-            if let Ok(diag) = serde_json::from_str::<Diagnostic>(&line) {
-                diagnostics.push(diag);
-            } else if line.contains(r#""emit":"metadata""#) {
-                tracing::debug!("{crate_name}: metadata after {:?}", started.elapsed());
-                metadata_written();
+            // Wasm hotpatches are linked as relocatable PIC modules, so replayed workspace crate
+            // compilations need to emit PIC-compatible objects too.
+            if self.is_wasm_or_wasi() {
+                cmd.arg("-Crelocation-model=pic");
+            } else if !self.isolates_bodies() {
+                // What `statics::adopt` rewrites. The wrapper already asked for it otherwise.
+                cmd.arg("--emit=llvm-bc");
             }
-        }
 
-        let status = child
-            .wait()
-            .await
-            .context("Failed to wait for rustc replay")?;
+            // Stream stdout/stderr and collect diagnostics/text lines. The captured rustc args
+            // include `--error-format=json-*`, so each diagnostic arrives as a single JSON line that
+            // parses into a `Diagnostic` with a pre-rendered string attached.
+            //
+            // We buffer rather than forward-as-we-go so that on failure the rendered diagnostics can
+            // be bundled into the `bail!` message — otherwise the "Build failed: ..." log lands
+            // *after* the streamed diagnostics in the TUI, making the error look detached from the
+            // output that explains it. On success we still forward everything, just after the child
+            // exits.
+            let mut child = cmd
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("Failed to spawn rustc replay")?;
 
-        if !status.success() {
-            let mut rendered = String::new();
-            for diag in &diagnostics {
-                if let Some(r) = diag.rendered.as_deref() {
-                    rendered.push('\n');
-                    rendered.push_str(r.trim_end());
+            let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+
+            let mut diagnostics: Vec<Diagnostic> = vec![];
+            let started = std::time::Instant::now();
+
+            loop {
+                let line = tokio::select! {
+                    Ok(Some(line)) = stdout.next_line() => line,
+                    Ok(Some(line)) = stderr.next_line() => line,
+                    else => break,
+                };
+
+                // Only Diagnostic-shaped JSON is interesting. Other rustc output (artifact/emit
+                // JSON lines, linker chatter, etc.) gets dropped — we don't want it polluting the
+                // bail message, and on success the replayed build shouldn't be surfacing it either.
+                if let Ok(diag) = serde_json::from_str::<Diagnostic>(&line) {
+                    diagnostics.push(diag);
+                } else if line.contains(r#""emit":"metadata""#) {
+                    tracing::debug!("{crate_name}: metadata after {:?}", started.elapsed());
+                    metadata_written();
                 }
             }
-            bail!("Failed to compile workspace dep crate '{crate_name}':{rendered}");
-        }
 
-        tracing::debug!("{crate_name}: compiled after {:?}", started.elapsed());
+            let status = child
+                .wait()
+                .await
+                .context("Failed to wait for rustc replay")?;
+
+            if !status.success() && steady {
+                // Once more from the files themselves, for errors that name their lines.
+                steady = false;
+                replay_args = entry_args.clone();
+                continue;
+            }
+            if !status.success() {
+                let mut rendered = String::new();
+                for diag in &diagnostics {
+                    if let Some(r) = diag.rendered.as_deref() {
+                        rendered.push('\n');
+                        rendered.push_str(r.trim_end());
+                    }
+                }
+                bail!("Failed to compile workspace dep crate '{crate_name}':{rendered}");
+            }
+
+            tracing::debug!("{crate_name}: compiled after {:?}", started.elapsed());
+            break diagnostics;
+        };
 
         // On success, forward any diagnostics (warnings, notes) through the normal channel.
-        for diag in diagnostics {
+        let link_prefix = format!("{}/", sources.display());
+        for mut diag in diagnostics {
+            diag.rendered = diag.rendered.map(|it| it.replace(&link_prefix, ""));
             ctx.status_build_diagnostic(diag);
         }
 
@@ -1020,7 +1053,7 @@ impl BuildRequest {
         if let Some(dep_info_path) = dep_info_path_for_rustc_args(&replay_args) {
             match RustcDepInfo::from_file(&dep_info_path) {
                 Ok(info) => {
-                    ctx.status_dep_info_discovered(info.canonicalize(rustc_args.cwd.clone()).files);
+                    ctx.status_dep_info_discovered(real_sources(info, &sources, &rustc_args.cwd));
                 }
                 Err(err) => tracing::debug!(
                     "Failed to read dep-info for replayed crate '{crate_name}' at {}: {err}",
@@ -1982,16 +2015,26 @@ fn tip_objects(link_args: &[String]) -> Vec<PathBuf> {
 }
 
 /// Whether the crate's sources mention any of the additions, or can't be told not to.
-fn uses(rustc_args: &RustcArgs, additions: &super::Additions) -> bool {
+fn uses(rustc_args: &RustcArgs, link: &Path, additions: &super::Additions) -> bool {
     let sources = dep_info_path_for_rustc_args(&rustc_args.args)
         .and_then(|path| RustcDepInfo::from_file(&path).ok())
-        .map(|info| info.canonicalize(rustc_args.cwd.clone()).files);
+        .map(|info| real_sources(info, link, &rustc_args.cwd));
     sources.is_none_or(|files| {
         files
             .iter()
             .filter(|file| file.extension().is_some_and(|it| it == "rs"))
             .any(|file| std::fs::read_to_string(file).is_ok_and(|code| additions.used_by(&code)))
     })
+}
+
+/// The files a crate was compiled from, where they are in the workspace instead of behind the sources link.
+fn real_sources(mut info: RustcDepInfo, link: &Path, cwd: &Path) -> Vec<PathBuf> {
+    for file in &mut info.files {
+        if let Ok(path) = file.strip_prefix(link) {
+            *file = path.to_path_buf();
+        }
+    }
+    info.canonicalize(cwd.to_path_buf()).files
 }
 
 /// Whether rustc compiles the crate incrementally. When it doesn't, an optimised crate's metadata also carries facts

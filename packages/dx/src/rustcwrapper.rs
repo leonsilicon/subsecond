@@ -119,7 +119,30 @@ fn steady_output(args_dir: &Path, args: &[String]) -> Option<Vec<String>> {
     let link = steady_out_dir(args_dir, name, Path::new(args.get(out_dir)?)).ok()?;
     let mut args = args.to_vec();
     args[out_dir] = link.display().to_string();
+    steady_entry(&sources_link(args_dir), &mut args);
     Some(args)
+}
+
+/// The link through which rustc reads the workspace, so that a patch can put other sources in the same place.
+pub fn sources_link(args_dir: &Path) -> PathBuf {
+    args_dir.join("src")
+}
+
+/// Names a crate's entry file through the sources link. Tells whether it could.
+pub fn steady_entry(link: &Path, args: &mut [String]) -> bool {
+    let entry = args
+        .iter_mut()
+        .skip(1)
+        .find(|arg| arg.ends_with(".rs") && !arg.starts_with('-'));
+    let Some(entry) = entry.filter(|it| Path::new(it.as_str()).is_relative()) else {
+        return false;
+    };
+    let steady = link.join(&*entry);
+    let there = steady.exists();
+    if there {
+        *entry = steady.display().to_string();
+    }
+    there
 }
 
 /// Points a crate's own link at `out_dir` and returns the link, for rustc to write through.
@@ -136,18 +159,34 @@ pub fn steady_out_dir(
         let links = args_dir.join("out");
         std::fs::create_dir_all(&links)?;
         let link = links.join(crate_name);
-        if std::fs::read_link(&link).ok().as_deref() != Some(out_dir) {
-            let new = links.join(format!("{crate_name}.new"));
-            let _ = std::fs::remove_file(&new);
-            std::os::unix::fs::symlink(out_dir, &new)?;
-            std::fs::rename(&new, &link)?;
-        }
+        point_link(&link, out_dir)?;
         Ok(link)
     }
     #[cfg(not(unix))]
     {
         let _ = (args_dir, crate_name);
         Ok(out_dir.to_path_buf())
+    }
+}
+
+/// Make `link` a link to `target`, in one step if it already is one to something else.
+pub fn point_link(link: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if std::fs::read_link(link).ok().as_deref() == Some(target) {
+            return Ok(());
+        }
+        let mut new = link.as_os_str().to_owned();
+        new.push(".new");
+        let new = PathBuf::from(new);
+        let _ = std::fs::remove_file(&new);
+        std::os::unix::fs::symlink(target, &new)?;
+        std::fs::rename(&new, link)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (link, target);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

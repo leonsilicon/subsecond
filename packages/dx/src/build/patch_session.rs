@@ -29,6 +29,8 @@ pub struct PatchScope {
     pub additions: HashMap<String, Additions>,
     /// Crates whose dependents may see the change.
     pub interfaces: HashSet<String>,
+    /// The edited files, with the text they had before.
+    pub before: HashMap<PathBuf, String>,
 }
 
 impl PatchScope {
@@ -36,6 +38,13 @@ impl PatchScope {
         self.bodies.extend(other.bodies);
         self.interfaces.extend(other.interfaces);
         merge_additions(&mut self.additions, other.additions);
+        keep_first(&mut self.before, other.before);
+    }
+}
+
+pub(crate) fn keep_first(into: &mut HashMap<PathBuf, String>, from: HashMap<PathBuf, String>) {
+    for (path, text) in from {
+        into.entry(path).or_insert(text);
     }
 }
 
@@ -54,6 +63,8 @@ pub struct PatchSession {
     pub sides: HashSet<String>,
     /// What crates have gained since the metadata in cargo's folder was written.
     pub additions: HashMap<String, Additions>,
+    /// The files edited since the full build, with the text it compiled.
+    pub before: HashMap<PathBuf, String>,
 
     /// The tip as last compiled.
     pub tip: Option<Tip>,

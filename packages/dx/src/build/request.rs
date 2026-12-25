@@ -1684,10 +1684,15 @@ impl BuildRequest {
                 cmd.env("RUSTC_WORKSPACE_WRAPPER", Workspace::path_to_dx()?);
 
                 if matches!(build_mode, BuildMode::Fat) && self.isolates_bodies() {
-                    cmd.env(
-                        crate::DX_RUSTC_FLAGS_ENV_VAR,
-                        super::ISOLATION_FLAGS.join("\n"),
-                    );
+                    let args_dir =
+                        dunce::canonicalize(self.rustc_wrapper_args_scope_dir(build_mode)?)?;
+                    let sources = crate::sources_link(&args_dir);
+                    let mut flags = super::ISOLATION_FLAGS.join("\n");
+                    if crate::point_link(&sources, &self.workspace.workspace_root()).is_ok() {
+                        // Paths in the program stay relative to the workspace, as cargo has them.
+                        flags += &format!("\n--remap-path-prefix={}=", sources.display());
+                    }
+                    cmd.env(crate::DX_RUSTC_FLAGS_ENV_VAR, flags);
                 }
 
                 Ok(cmd)
