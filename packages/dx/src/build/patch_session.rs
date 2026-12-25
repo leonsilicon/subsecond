@@ -5,7 +5,7 @@
 //! symbols) is kept here, for as long as the fat build it belongs to.
 
 use super::statics;
-use super::{Additions, HotpatchModuleCache};
+use super::{Additions, HotpatchModuleCache, NearCrates};
 use crate::BuildArtifacts;
 use anyhow::{Context, Result};
 use object::{Object, ObjectSymbol};
@@ -68,6 +68,9 @@ pub struct PatchSession {
     pub additions: HashMap<String, Additions>,
     /// The files edited since the full build, with the text it compiled.
     pub before: HashMap<PathBuf, String>,
+
+    /// What compiles load, where they find it faster.
+    pub(crate) near: Option<NearCrates>,
 
     /// The tip as last compiled.
     pub tip: Option<Tip>,

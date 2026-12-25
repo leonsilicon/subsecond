@@ -222,14 +222,16 @@ impl BuildRequest {
         self.mirror_sources(&session.before)?;
         self.replay_crates(ctx, workspace_rustc_args, &replayed_crates)
             .await?;
+        self.renew_near(&mut session, workspace_rustc_args, &replayed_crates);
         for name in &replayed_crates {
             session.sides.remove(name);
         }
+        let near = session.near.as_ref();
         let side_builds = side_crates.iter().map(|name| async move {
             let rustc_args = workspace_rustc_args
                 .replay_args(name)
                 .with_context(|| format!("Missing rustc args for replay: '{name}'"))?;
-            self.compile_dep_crate(ctx, name, rustc_args, &self.side_dir(name), &[], || {})
+            self.compile_dep_crate(ctx, name, rustc_args, &self.side_dir(name), &[], near, || {})
                 .await
                 .with_context(|| format!("Failed to compile workspace crate '{name}'"))
         });
@@ -503,7 +505,7 @@ impl BuildRequest {
                     let rustc_args = workspace_rustc_args
                         .replay_args(name)
                         .with_context(|| format!("Missing rustc args for replay: '{name}'"))?;
-                    self.compile_dep_crate(ctx, name, rustc_args, stage, moved, || {
+                    self.compile_dep_crate(ctx, name, rustc_args, stage, moved, None, || {
                         written.send_replace(true);
                     })
                     .await
@@ -695,12 +697,39 @@ impl BuildRequest {
         let Some((name, args)) = crates.max_by_key(|(_, args)| libraries(args)) else {
             return Ok(());
         };
-        let session = cache.session.lock().await;
+        let mut session = cache.session.lock().await;
+        if session.near.is_none() {
+            let folder = super::near_folder(&self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?);
+            let args = workspace_rustc_args.rustc_args.iter();
+            let args = args.filter_map(|(key, args)| key.ends_with(".lib").then_some(&**args));
+            match tokio::task::block_in_place(|| super::NearCrates::gather(folder, args)) {
+                Ok(near) => session.near = Some(near),
+                Err(err) => tracing::debug!("The crates stay where cargo put them: {err:#}"),
+            }
+        }
         if !session.sides.contains(name) {
-            self.compile_dep_crate(ctx, name, args, &self.side_dir(name), &[], || {})
+            let (near, side) = (session.near.as_ref(), self.side_dir(name));
+            self.compile_dep_crate(ctx, name, args, &side, &[], near, || {})
                 .await?;
         }
         Ok(())
+    }
+
+    /// The crates that were compiled in cargo's folders are new there: what compiles load has to be too.
+    fn renew_near(
+        &self,
+        session: &mut super::PatchSession,
+        workspace_rustc_args: &WorkspaceRustcArgs,
+        compiled: &[String],
+    ) {
+        let Some(near) = &session.near else { return };
+        let renewed = self
+            .stages(workspace_rustc_args, compiled)
+            .and_then(|stages| stages.iter().try_for_each(|(cargos, _)| near.renew(cargos)));
+        if let Err(err) = renewed {
+            tracing::debug!("The crates are loaded from where cargo put them: {err:#}");
+            session.near = None;
+        }
     }
 
     /// Compile the dependents of the crates that gained something, and whether there were any.
@@ -728,6 +757,7 @@ impl BuildRequest {
 
             self.replay_crates(&ctx, workspace_rustc_args, &order)
                 .await?;
+            self.renew_near(&mut session, workspace_rustc_args, &order);
             for name in &order {
                 session.sides.remove(name);
             }
@@ -927,6 +957,7 @@ impl BuildRequest {
         rustc_args: &RustcArgs,
         out_dir: &Path,
         moved: &[(String, String)],
+        near: Option<&super::NearCrates>,
         metadata_written: impl Fn(),
     ) -> Result<()> {
         if !rustc_args.args.iter().any(|arg| Path::new(arg) == out_dir) {
@@ -981,6 +1012,10 @@ impl BuildRequest {
 
             replay_args.push(arg.clone());
             idx += 1;
+        }
+
+        if let Some(near) = near {
+            replay_args = near.redirect(replay_args);
         }
 
         let sources = crate::sources_link(&args_dir);
