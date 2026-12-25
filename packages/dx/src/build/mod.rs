@@ -24,6 +24,7 @@ mod patch;
 mod patch_session;
 mod renderer;
 mod request;
+mod shapes;
 mod statics;
 mod steady_lines;
 
@@ -35,4 +36,5 @@ pub(crate) use context::*;
 pub(crate) use patch::*;
 pub(crate) use patch_session::*;
 pub(crate) use request::*;
+pub(crate) use shapes::*;
 pub(crate) use steady_lines::*;

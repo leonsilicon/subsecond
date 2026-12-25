@@ -31,6 +31,8 @@ pub struct PatchScope {
     pub interfaces: HashSet<String>,
     /// The edited files, with the text they had before.
     pub before: HashMap<PathBuf, String>,
+    /// What the running program may hold in a layout the edits changed. Not empty: it has to start again.
+    pub shapes: Vec<String>,
 }
 
 impl PatchScope {
@@ -39,6 +41,7 @@ impl PatchScope {
         self.interfaces.extend(other.interfaces);
         merge_additions(&mut self.additions, other.additions);
         keep_first(&mut self.before, other.before);
+        self.shapes.extend(other.shapes);
     }
 }
 

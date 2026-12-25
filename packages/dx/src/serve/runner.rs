@@ -610,15 +610,23 @@ impl AppServer {
                 // dependency graph or build inputs — patch_rebuild can't handle that, so we go
                 // through the fat-rebuild path even when patches are otherwise available.
                 HotReloadMode::Hotpatch
-                    if needs_deep_rebuild || !self.has_hotpatchable_builds() =>
+                    if needs_deep_rebuild
+                        || !self.has_hotpatchable_builds()
+                        || !scope.shapes.is_empty() =>
                 {
+                    if !scope.shapes.is_empty() {
+                        tracing::info!(
+                            "Restarting: the running app may hold a value of the changed {}",
+                            scope.shapes.join(", ")
+                        );
+                    }
                     self.client.start_rebuild(BuildMode::Fat, BuildId::PRIMARY);
                     if let Some(server) = self.server.as_mut() {
                         server.start_rebuild(BuildMode::Fat, BuildId::SECONDARY);
                     }
                     self.clear_hot_reload_changes();
                     self.clear_cached_rsx();
-                    if needs_deep_rebuild {
+                    if needs_deep_rebuild || !scope.shapes.is_empty() {
                         self.clear_patches();
                     }
                     server.send_reload_start().await;
@@ -1541,6 +1549,7 @@ impl AppServer {
             }
         }
         for (name, paths) in changed {
+            scope.shapes.extend(self.changed_shapes(&name, &paths));
             let started = std::time::Instant::now();
             let reach = self.edit_reach(&name, &paths);
             tracing::debug!(
@@ -1561,6 +1570,39 @@ impl AppServer {
             }
         }
         scope
+    }
+
+    /// What the edits to some files of a crate give another layout, in the running program's memory.
+    fn changed_shapes(&self, crate_name: &str, paths: &[&PathBuf]) -> Vec<String> {
+        let (mut old, mut new) = (vec![], vec![]);
+        for path in paths {
+            let was = self.file_map.get(*path).map(|it| it.contents.as_str());
+            let is = std::fs::read_to_string(path).unwrap_or_default();
+            // Code that doesn't parse doesn't compile either, so nothing of it gets to run.
+            let (Ok(was), Ok(is)) = (syn::parse_file(was.unwrap_or_default()), syn::parse_file(&is))
+            else {
+                continue;
+            };
+            old.push(was);
+            new.push(is);
+        }
+        crate::changed_shapes(&old, &new, |name| {
+            let mut users = self
+                .client
+                .build
+                .workspace_dependents_closure([crate_name.to_string()].iter());
+            users.insert(crate_name.to_string());
+            let folders = self.workspace_crate_folders();
+            self.file_map.iter().any(|(path, file)| {
+                let code = file.most_recent.as_ref().unwrap_or(&file.contents);
+                code.contains(name)
+                    && path
+                        .ancestors()
+                        .find_map(|it| folders.get(it))
+                        .is_some_and(|owner| users.contains(owner))
+                    && crate::sizes_an_array(code, name)
+            })
+        })
     }
 
     /// How far the edits to some files of a crate reach, if that can be told from their sources.

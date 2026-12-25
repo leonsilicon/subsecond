@@ -342,6 +342,17 @@ pub struct BuildArtifacts {
     pub(crate) android_hosts: ActiveAndroidHosts,
 }
 
+/// The program that installs and starts the app, for an app that another build system packages: it is given the
+/// library to put in it, and the dev server's port.
+pub(crate) fn external_app() -> Option<PathBuf> {
+    std::env::var_os("DX_EXTERNAL_APP").map(PathBuf::from)
+}
+
+/// The oldest Android version the app runs on, when no `Dioxus.toml` says.
+pub(crate) fn min_sdk_override() -> Option<u32> {
+    std::env::var("DX_ANDROID_MIN_SDK").ok()?.parse().ok()
+}
+
 impl BuildRequest {
     /// Create a new build request.
     ///
@@ -369,6 +380,13 @@ impl BuildRequest {
         };
 
         let main_package = &workspace.krates[crate_package];
+
+        // A package without a program is patched as the shared library an app of its own loads.
+        let has = |kind| main_package.targets.iter().any(|it| it.kind.contains(&kind));
+        let target_kind = match target_kind {
+            TargetKind::Bin if !has(TargetKind::Bin) && has(TargetKind::CDyLib) => TargetKind::CDyLib,
+            kind => kind,
+        };
 
         let target_name = args
             .example
@@ -842,7 +860,9 @@ impl BuildRequest {
 
         // If no custom linker is set, then android falls back to us as the linker
         if custom_linker.is_none() && bundle == BundleFormat::Android {
-            let min_sdk_version = config.application.android_min_sdk_version.unwrap_or(28);
+            let min_sdk_version = min_sdk_override()
+                .or(config.application.android_min_sdk_version)
+                .unwrap_or(28);
             custom_linker = Some(
                 workspace
                     .android_tools()?
@@ -958,7 +978,7 @@ impl BuildRequest {
         .await;
 
         // We want to copy over the prebuilt OpenSSL binaries to ~/.dx/prebuilt/openssl-<version>
-        if self.bundle == BundleFormat::Android {
+        if self.bundle == BundleFormat::Android && external_app().is_none() {
             AndroidTools::unpack_prebuilt_openssl()?;
         }
 
@@ -1148,7 +1168,11 @@ impl BuildRequest {
                         artifact.fresh,
                     );
                     android_hosts.record(&artifact);
-                    output_location = artifact.executable.map(Into::into);
+                    let library = (artifact.target.name == self.executable_name()
+                        && artifact.target.kind.contains(&cargo_metadata::TargetKind::CDyLib))
+                    .then(|| artifact.filenames.first().cloned())
+                    .flatten();
+                    output_location = artifact.executable.or(library).map(Into::into);
                 }
 
                 // todo: this can occasionally swallow errors, so we should figure out what exactly is going wrong
@@ -1443,7 +1467,8 @@ impl BuildRequest {
         use super::assets::extract_symbols_from_file;
 
         let skip_assets = self.skip_assets;
-        let needs_android_artifacts = self.bundle == BundleFormat::Android;
+        let needs_android_artifacts =
+            self.bundle == BundleFormat::Android && external_app().is_none();
         let needs_swift_packages = matches!(self.bundle, BundleFormat::Ios | BundleFormat::MacOS);
 
         if skip_assets && !needs_android_artifacts && !needs_swift_packages {
@@ -1753,9 +1778,12 @@ impl BuildRequest {
             TargetKind::Bin => cargo_args.push("--bin".to_string()),
             TargetKind::Lib => cargo_args.push("--lib".to_string()),
             TargetKind::Example => cargo_args.push("--example".to_string()),
+            TargetKind::CDyLib => cargo_args.push("--lib".to_string()),
             _ => {}
         };
-        cargo_args.push(self.executable_name().to_string());
+        if !matches!(self.executable_type(), TargetKind::CDyLib) {
+            cargo_args.push(self.executable_name().to_string());
+        }
 
         // Set offline/locked/frozen
         let lock_opts = crate::verbosity_or_default();
@@ -2071,6 +2099,7 @@ impl BuildRequest {
             }
 
             // The rest of the Android project is written by `build_android_app_dir`
+            BundleFormat::Android if external_app().is_some() => {}
             BundleFormat::Android => self.write_android_activity(&artifacts.android_hosts)?,
 
             // Probably some custom format or a plist file (haha)
@@ -2193,7 +2222,7 @@ impl BuildRequest {
     async fn assemble(&self, ctx: &BuildContext) -> Result<()> {
         ctx.profile_phase("Assembling Bundle");
 
-        if let BundleFormat::Android = self.bundle {
+        if self.bundle == BundleFormat::Android && external_app().is_none() {
             self.assemble_android(ctx).await?;
         }
 
@@ -2248,7 +2277,7 @@ impl BuildRequest {
             // we could download the templates from somewhere (github?) but after having banged my head against
             // cargo-mobile2 for ages, I give up with that. We're literally just going to hardcode the templates
             // by writing them here.
-            if self.bundle == BundleFormat::Android {
+            if self.bundle == BundleFormat::Android && external_app().is_none() {
                 self.build_android_app_dir()?;
             }
 

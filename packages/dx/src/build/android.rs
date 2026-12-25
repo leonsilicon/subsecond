@@ -1055,9 +1055,8 @@ impl BuildRequest {
 
     /// Returns the min sdk version set in config. If not set 24 is returned as a default.
     fn min_sdk_version_or_default(&self) -> u32 {
-        self.config
-            .application
-            .android_min_sdk_version
+        super::min_sdk_override()
+            .or(self.config.application.android_min_sdk_version)
             .unwrap_or(28)
     }
 

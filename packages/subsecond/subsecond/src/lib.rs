@@ -276,6 +276,8 @@ pub fn call<O>(mut f: impl FnMut() -> O) -> O {
 // just in case multiple threads try to call the jump table before synchronization with the runtime.
 // For Dioxus purposes, this is not a big deal, but for libraries like bevy which heavily rely on
 // multithreading, it might become an issue.
+/// The address of the program's own `main`, when it says so.
+static STATED_REFERENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static APP_JUMP_TABLE: AtomicPtr<JumpTable> = AtomicPtr::new(std::ptr::null_mut());
 static HOTRELOAD_HANDLERS: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
 
@@ -298,7 +300,7 @@ pub fn register_handler(handler: Arc<dyn Fn() + Send + Sync + 'static>) {
 ///
 /// You should only use this lifetime in temporary contexts - not *across* hotpatches!
 pub unsafe fn get_jump_table() -> Option<&'static JumpTable> {
-    let ptr = APP_JUMP_TABLE.load(std::sync::atomic::Ordering::Relaxed);
+    let ptr = APP_JUMP_TABLE.load(std::sync::atomic::Ordering::Acquire);
     if ptr.is_null() {
         return None;
     }
@@ -308,7 +310,7 @@ pub unsafe fn get_jump_table() -> Option<&'static JumpTable> {
 unsafe fn commit_patch(table: JumpTable) {
     APP_JUMP_TABLE.store(
         Box::into_raw(Box::new(table)),
-        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Release,
     );
     HOTRELOAD_HANDLERS
         .lock()
@@ -737,6 +739,12 @@ pub enum PatchError {
     AndroidMemfd(String),
 }
 
+/// States where the patched library's own `main` is, for a library whose process has another `main`, as every
+/// Android app's does. Call it before connecting.
+pub fn set_aslr_reference(main: *const ()) {
+    STATED_REFERENCE.store(main as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// This function returns the address of the main function in the current executable. This is used as
 /// an anchor to reference the current executable's base address.
 ///
@@ -749,6 +757,14 @@ pub enum PatchError {
 pub fn aslr_reference() -> usize {
     #[cfg(target_family = "wasm")]
     return 0;
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let stated = STATED_REFERENCE.load(std::sync::atomic::Ordering::Relaxed);
+        if stated != 0 {
+            return stated;
+        }
+    }
 
     #[cfg(not(target_family = "wasm"))]
     unsafe {

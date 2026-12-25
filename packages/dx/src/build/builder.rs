@@ -764,6 +764,20 @@ impl AppBuilder {
                 }
             }
 
+            BundleFormat::Android if super::external_app().is_some() => {
+                let app = super::external_app().unwrap();
+                let status = Command::new(&app)
+                    .arg(self.build.main_exe())
+                    .arg(devserver_ip.port().to_string())
+                    .stdin(Stdio::null())
+                    .status()
+                    .await
+                    .with_context(|| format!("Failed to run {app:?}"))?;
+                if !status.success() {
+                    bail!("{app:?} did not start the app: {status}");
+                }
+            }
+
             BundleFormat::Android => {
                 self.open_android(false, devserver_ip, envs, self.build.device_name.clone())
                     .await?;
@@ -942,9 +956,29 @@ impl AppBuilder {
 
         // If it's android, we need to copy the assets to the device and then change the location of the patch
         if self.build.bundle == BundleFormat::Android {
+            // The device needs no symbol names: the jump table is made here. A smaller patch arrives sooner.
+            let small = new.with_extension("stripped.so");
+            let strip = self.build.workspace.android_tools()?.ar_path().with_file_name("llvm-strip");
+            let stripped = Command::new(strip)
+                .arg("--strip-unneeded")
+                .arg("-o")
+                .args([&small, &new])
+                .status()
+                .await
+                .is_ok_and(|it| it.success());
+            let sent = std::time::Instant::now();
             jump_table.lib = self
-                .copy_file_to_android_tmp(&new, &(PathBuf::from(new.file_name().unwrap())))
+                .copy_file_to_android_tmp(
+                    if stripped { &small } else { &new },
+                    &(PathBuf::from(new.file_name().unwrap())),
+                )
                 .await?;
+            tracing::debug!(
+                "Sent {} KB to the device in {:?}",
+                small.metadata().map_or(0, |it| it.len() / 1024),
+                sent.elapsed()
+            );
+            _ = std::fs::remove_file(small);
         }
 
         let changed_files = match &res.mode {
@@ -1053,15 +1087,18 @@ impl AppBuilder {
         tracing::debug!("Pushing asset to device: {target:?}");
 
         let res = Command::new(&self.build.workspace.android_tools()?.adb)
-            .arg("push")
+            .args(["push", "-z", "zstd"])
             .arg(changed_file)
             .arg(&target)
             .output()
             .await
-            .context("Failed to push asset to device");
+            .context("Failed to push asset to device")?;
 
-        if let Err(e) = res {
-            tracing::debug!("Failed to push asset to device: {e}");
+        if !res.status.success() {
+            bail!(
+                "Failed to push {changed_file:?} to the device: {}",
+                String::from_utf8_lossy(&res.stderr).trim()
+            );
         }
 
         Ok(target)
