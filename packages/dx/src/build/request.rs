@@ -1385,6 +1385,11 @@ impl BuildRequest {
     /// Note: Windows `.dll` bundling is not yet implemented — system DLLs should not be
     /// bundled, and we don't yet distinguish user DLLs from system ones.
     async fn write_frameworks(&self, artifacts: &BuildArtifacts) -> Result<()> {
+        // The app's own package holds the libraries it links to.
+        if external_app().is_some() {
+            return Ok(());
+        }
+
         let framework_dir = self.frameworks_folder();
 
         // We have some prebuilt stuff that needs to be copied into the framework dir
