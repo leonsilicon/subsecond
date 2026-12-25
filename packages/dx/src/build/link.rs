@@ -646,6 +646,43 @@ impl BuildRequest {
                 }
             }
         }
+        // Only a slower first patch if this fails.
+        if let Err(err) = self.warm_up(&ctx, workspace_rustc_args, cache).await {
+            tracing::debug!("Failed to warm up: {err:#}");
+        }
+        Ok(())
+    }
+
+    /// Compile a crate as it is. The first compile after a full build waits a second for the disk, and for macOS to check
+    /// the libraries of macros, but the ones after it don't.
+    async fn warm_up(
+        &self,
+        ctx: &BuildContext,
+        workspace_rustc_args: &WorkspaceRustcArgs,
+        cache: &HotpatchModuleCache,
+    ) -> Result<()> {
+        if !self.isolates_bodies() {
+            return Ok(());
+        }
+        let crates = workspace_rustc_args
+            .rustc_args
+            .iter()
+            .filter_map(|(key, args)| Some((key.strip_suffix(".lib")?, args)))
+            .filter(|(_, args)| is_incremental(args));
+
+        // The crate with the most of them, as it is.
+        let libraries = |args: &RustcArgs| {
+            let named = |arg: &&String| arg.starts_with("dependency=");
+            args.args.iter().filter(named).count()
+        };
+        let Some((name, args)) = crates.max_by_key(|(_, args)| libraries(args)) else {
+            return Ok(());
+        };
+        let session = cache.session.lock().await;
+        if !session.sides.contains(name) {
+            self.compile_dep_crate(ctx, name, args, &self.side_dir(name), &[], || {})
+                .await?;
+        }
         Ok(())
     }
 
