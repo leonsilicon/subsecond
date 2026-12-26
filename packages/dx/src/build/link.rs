@@ -219,7 +219,10 @@ impl BuildRequest {
             }
         }
         super::keep_first(&mut session.before, scope.before.clone());
-        self.mirror_sources(&session.before)?;
+        {
+            let session = &mut *session;
+            self.mirror_sources(&mut session.mirrored, &session.before)?;
+        }
         self.replay_crates(ctx, workspace_rustc_args, &replayed_crates)
             .await?;
         self.renew_near(&mut session, workspace_rustc_args, &replayed_crates);
@@ -238,7 +241,8 @@ impl BuildRequest {
         futures_util::future::try_join_all(side_builds).await?;
         for name in replayed_crates.iter().chain(&side_crates) {
             if let Some(args) = workspace_rustc_args.replay_args(name) {
-                session.held.hold(name, &incremental_files(args));
+                let files = super::incremental_files(session.near.as_ref(), args);
+                session.held.hold(name, &files);
             }
         }
         session.sides.extend(side_crates);
@@ -454,13 +458,17 @@ impl BuildRequest {
     }
 
     /// Have rustc read the edited files with the lines around each edit where the full build had them.
-    fn mirror_sources(&self, before: &HashMap<PathBuf, String>) -> Result<()> {
+    fn mirror_sources(
+        &self,
+        mirrored: &mut super::Mirrored,
+        before: &HashMap<PathBuf, String>,
+    ) -> Result<()> {
         if !self.isolates_bodies() || before.is_empty() || !cfg!(unix) {
             return Ok(());
         }
         let args_dir = dunce::canonicalize(self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?)?;
         let mirror = args_dir.join("mirror");
-        super::update_mirror(&mirror, &self.workspace.workspace_root(), before)?;
+        super::update_mirror(&mirror, &self.workspace.workspace_root(), before, mirrored)?;
         crate::point_link(&crate::sources_link(&args_dir), &mirror)?;
         Ok(())
     }
@@ -723,7 +731,8 @@ impl BuildRequest {
                 && let entry = args.cwd.join(entry)
                 && let Ok(text) = std::fs::read_to_string(&entry)
             {
-                self.mirror_sources(&HashMap::from([(entry, text)]))?;
+                let before = HashMap::from([(entry, text)]);
+                self.mirror_sources(&mut session.mirrored, &before)?;
             }
             let (near, side) = (session.near.as_ref(), self.side_dir(name));
             self.compile_dep_crate(ctx, name, args, &side, &[], near, || {})
@@ -739,26 +748,40 @@ impl BuildRequest {
         rustc_args: &RustcArgs,
     ) -> Result<()> {
         let sysroot = &self.workspace.sysroot;
-        let (linker, _) = without_ndk_script(self.select_linker()?);
+        let (linker, target) = without_ndk_script(self.select_linker()?);
         let llvm = super::statics::llvm_tools(sysroot);
         let mut tools = ["llvm-dis", "llc", "llvm-ar"].map(|it| llvm.join(it)).to_vec();
         tools.extend([
             PathBuf::from(&rustc_args.args[0]),
             linker.with_file_name("ld.lld"),
-            linker,
+            linker.clone(),
         ]);
         tools.retain(|tool| tool.exists());
 
+        // rustc and LLVM's tools each have an LLVM of their own.
+        let mut libraries = super::files_in(&sysroot.join("lib"), 0);
+        libraries.extend(super::files_in(&llvm.with_file_name("lib"), 0));
+        libraries.retain(|it| {
+            let name = it.file_name().unwrap_or_default().to_string_lossy();
+            super::is_program(it) && !name.contains("_rt.")
+        });
         let std = sysroot.join("lib/rustlib").join(self.triple.to_string());
+        let mut linked = super::files_in(&std.join("lib"), 0);
+        if let (Some(target), Some(ndk)) = (target, linker.ancestors().nth(2)) {
+            let target = target.trim_start_matches("--target=");
+            let triple = target.trim_end_matches(|it: char| it.is_ascii_digit());
+            let system = ndk.join("sysroot/usr/lib").join(triple);
+            linked.extend(super::files_in(&system.join(&target[triple.len()..]), 0));
+            libraries.extend(["libc++.dylib", "libxml2.2.dylib"].map(|it| ndk.join("lib").join(it)));
+        }
+
         let near = session.near.as_ref().map(super::NearCrates::files);
         let (macros, crates): (Vec<_>, Vec<_>) =
             (near.into_iter().flatten()).partition(|file| super::is_program(file));
-        let libraries = super::files_in(&sysroot.join("lib"), 0).into_iter();
-        let libraries = libraries.filter(|it| !it.to_string_lossy().contains("_rt."));
         let programs = tools.iter().cloned().chain(libraries).chain(macros);
         tokio::task::block_in_place(|| {
             session.held.keep_reading(programs.collect());
-            session.held.hold("std", &super::files_in(&std.join("lib"), 0));
+            session.held.hold("linked", &linked);
             session.held.hold("crates", &crates);
         });
 
@@ -812,7 +835,10 @@ impl BuildRequest {
                 .filter(|name| workspace_rustc_args.replay_args(name).is_some())
                 .collect();
             let order = self.workspace_hotpatch_replay_order(&compiled)?;
-            self.mirror_sources(&session.before)?;
+            {
+                let session = &mut *session;
+                self.mirror_sources(&mut session.mirrored, &session.before)?;
+            }
 
             self.replay_crates(&ctx, workspace_rustc_args, &order)
                 .await?;
@@ -2187,28 +2213,6 @@ fn real_sources(mut info: RustcDepInfo, link: &Path, cwd: &Path) -> Vec<PathBuf>
 
 /// Whether rustc compiles the crate incrementally. When it doesn't, an optimised crate's metadata also carries facts
 /// it deduced from function bodies, which dependents are compiled by.
-/// What the last compile of a crate left for the next one.
-fn incremental_files(rustc_args: &RustcArgs) -> Vec<PathBuf> {
-    let value = |flag: &str| {
-        let args = rustc_args.args.iter();
-        args.filter_map(|arg| arg.trim_start_matches("-C").strip_prefix(flag))
-            .next()
-    };
-    let named = rustc_args.args.iter().position(|arg| arg == "--crate-name");
-    let name = named.and_then(|at| rustc_args.args.get(at + 1));
-    let (Some(dir), Some(name)) = (value("incremental="), name) else {
-        return vec![];
-    };
-    let prefix = format!("{name}-");
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .flat_map(|entry| super::files_in(&entry.path(), 1))
-        .collect()
-}
-
 fn is_incremental(rustc_args: &RustcArgs) -> bool {
     rustc_args
         .args

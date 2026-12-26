@@ -18,6 +18,8 @@ pub(crate) struct NearCrates {
     folder: PathBuf,
     /// Cargo's folders whose crates are here.
     of: HashSet<PathBuf>,
+    /// Whether they are on another disk.
+    apart: bool,
 }
 
 impl NearCrates {
@@ -46,13 +48,17 @@ impl NearCrates {
 
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir(&folder)?;
+        let apart = files
+            .iter()
+            .next()
+            .is_some_and(|file| !same_disk(file, &folder));
         // Where two crates have one name, every compile looks where cargo said.
         files.par_iter().try_for_each(|file| {
             let near = folder.join(file.file_name().unwrap());
             anyhow::ensure!(!near.exists(), "Two crates are called {near:?}");
             link_or_copy(file, &near)
         })?;
-        Ok(Self { folder, of })
+        Ok(Self { folder, of, apart })
     }
 
     pub(crate) fn files(&self) -> Vec<PathBuf> {
@@ -78,11 +84,33 @@ impl NearCrates {
         Ok(())
     }
 
+    /// Where a compile keeps what the next one of its crate reuses. rustc writes it anew each time, so it goes to this disk too.
+    fn incremental(&self, name: &str, cargos: &Path) -> Option<PathBuf> {
+        if !self.apart {
+            return None;
+        }
+        let kept = self.folder.join("incremental");
+        for from in own_incremental(name, cargos) {
+            let to = kept.join(from.file_name()?);
+            if !to.exists() {
+                copy_folder(&from, &to).ok()?;
+            }
+        }
+        Some(kept)
+    }
+
     /// A compile's arguments, with everything that is here loaded from here.
     pub(crate) fn redirect(&self, args: Vec<String>) -> Vec<String> {
         let mut out = Vec::with_capacity(args.len());
+        let name = crate_name(&args).map(String::from);
         let mut args = args.into_iter().peekable();
-        while let Some(arg) = args.next() {
+        while let Some(mut arg) = args.next() {
+            if let (Some(at), Some(name)) = (arg.find(INCREMENTAL), &name) {
+                let (flag, dir) = arg.split_at(at + INCREMENTAL.len());
+                if let Some(near) = self.incremental(name, Path::new(dir)) {
+                    arg = format!("{flag}{}", near.display());
+                }
+            }
             let value = args.peek().map(String::as_str).unwrap_or_default();
             if arg == "-L" {
                 let dir = value.strip_prefix("dependency=").map(Path::new);
@@ -107,6 +135,60 @@ impl NearCrates {
         out.extend(["-L".into(), format!("dependency={}", self.folder.display())]);
         out
     }
+}
+
+const INCREMENTAL: &str = "incremental=";
+
+fn crate_name(args: &[String]) -> Option<&str> {
+    let flag = args.iter().position(|arg| arg == "--crate-name")?;
+    args.get(flag + 1).map(String::as_str)
+}
+
+/// The folders that rustc keeps for a crate, one for each way it is compiled.
+fn own_incremental(name: &str, all: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(all).into_iter().flatten().flatten();
+    let own = |it: &std::fs::DirEntry| {
+        let folder = it.file_name();
+        let of = folder.to_str().and_then(|it| it.rsplit_once('-'));
+        of.is_some_and(|(of, _)| of == name)
+    };
+    entries.filter(own).map(|it| it.path()).collect()
+}
+
+/// What the last compile of a crate left for the next one.
+pub(crate) fn incremental_files(near: Option<&NearCrates>, args: &RustcArgs) -> Vec<PathBuf> {
+    let dir = args.args.iter().find_map(|arg| arg.split_once(INCREMENTAL));
+    let (Some((_, dir)), Some(name)) = (dir, crate_name(&args.args)) else {
+        return vec![];
+    };
+    let near = near.and_then(|near| near.incremental(name, Path::new(dir)));
+    let dir = near.as_deref().unwrap_or(Path::new(dir));
+    let own = own_incremental(name, dir).into_iter();
+    own.flat_map(|it| super::files_in(&it, 1)).collect()
+}
+
+fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        match from.is_dir() {
+            true => copy_folder(&from, &to)?,
+            false => std::fs::copy(&from, &to).map(|_| ())?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_disk(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let disk = |path: &Path| path.metadata().map(|it| it.dev()).ok();
+    disk(a) == disk(b)
+}
+
+#[cfg(not(unix))]
+fn same_disk(_: &Path, _: &Path) -> bool {
+    true
 }
 
 fn link_or_copy(file: &Path, near: &Path) -> Result<()> {
@@ -211,6 +293,31 @@ mod tests {
         write(&a.join("liba-1.rmeta"), "newer");
         crates.renew(&a).unwrap();
         assert_eq!(std::fs::read(near.join("liba-1.rmeta")).unwrap(), b"newer");
+
+        // On another disk, what a compile reuses is copied once, for that crate alone.
+        let cargos = root.join("incremental");
+        write(&cargos.join("a-1x/s-1/dep-graph.bin"), "graph");
+        write(&cargos.join("a_b-2x/s-1/dep-graph.bin"), "other");
+        let args = strings(&[
+            "--crate-name",
+            "a",
+            &format!("-Cincremental={}", cargos.display()),
+        ]);
+        assert_eq!(crates.redirect(args.clone())[2], args[2]);
+        let apart = NearCrates {
+            apart: true,
+            ..crates
+        };
+        let kept = near.join("incremental");
+        let expected = format!("-Cincremental={}", kept.display());
+        assert_eq!(apart.redirect(args.clone())[2], expected);
+        let captured = RustcArgs {
+            args,
+            ..Default::default()
+        };
+        let files = [kept.join("a-1x/s-1/dep-graph.bin")];
+        assert_eq!(incremental_files(Some(&apart), &captured), files);
+        assert!(!kept.join("a_b-2x").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -15,7 +15,11 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     str::FromStr,
+    time::SystemTime,
 };
+
+/// The mirror's folders: when each changed in the workspace, and what in it isn't a link.
+pub(crate) type Mirrored = HashMap<PathBuf, (SystemTime, Vec<PathBuf>)>;
 
 /// Bring the mirror of `workspace` in `mirror` up to date. `before` has the files edited since the full build, with their
 /// text back then.
@@ -23,6 +27,7 @@ pub(crate) fn update_mirror(
     mirror: &Path,
     workspace: &Path,
     before: &HashMap<PathBuf, String>,
+    mirrored: &mut Mirrored,
 ) -> Result<()> {
     let edited: HashMap<&Path, &String> = before
         .iter()
@@ -36,7 +41,22 @@ pub(crate) fn update_mirror(
 
     for folder in &folders {
         let copy = mirror.join(folder);
-        if !copy.symlink_metadata().is_ok_and(|it| it.is_dir()) {
+        // Reading every folder above an edited file takes a second where the disk is busy.
+        let changed = workspace.join(folder).metadata().and_then(|it| it.modified());
+        let own = folders.iter().chain(edited.keys());
+        let mut own: Vec<_> = own
+            .filter(|it| it.parent() == Some(folder))
+            .map(|it| it.to_path_buf())
+            .collect();
+        own.sort();
+        let state = changed.ok().map(|changed| (changed, own));
+        // A link here would lead what is written below into the workspace.
+        let is_own = copy.symlink_metadata().is_ok_and(|it| it.is_dir());
+        if is_own && state.is_some() && mirrored.get(*folder) == state.as_ref() {
+            continue;
+        }
+        mirrored.remove(*folder);
+        if !is_own {
             discard(&copy)?;
             std::fs::create_dir_all(&copy)?;
         }
@@ -54,6 +74,9 @@ pub(crate) fn update_mirror(
             if !folders.contains(path.as_path()) && !edited.contains_key(path.as_path()) {
                 link(&workspace.join(&path), &mirror.join(&path))?;
             }
+        }
+        if let Some(state) = state {
+            mirrored.insert(folder.to_path_buf(), state);
         }
     }
 
@@ -298,9 +321,10 @@ mod tests {
         std::fs::write(workspace.join("a/b/gone.rs"), "gone").unwrap();
         std::fs::write(&file, format!("{OLD}fn more() {{}}\n")).unwrap();
         let before = HashMap::from([(file.clone(), OLD.to_string())]);
+        let mut mirrored = Mirrored::default();
         let read = |path: &str| std::fs::read_to_string(mirror.join(path)).ok();
 
-        update_mirror(&mirror, &workspace, &before).unwrap();
+        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
         assert_eq!(read("a/other/x.rs").unwrap(), "x");
         assert_eq!(read("a/b/gone.rs").unwrap(), "gone");
         assert_eq!(
@@ -312,15 +336,27 @@ mod tests {
         std::fs::remove_file(workspace.join("a/b/gone.rs")).unwrap();
         std::fs::write(workspace.join("a/b/new.rs"), "new").unwrap();
         std::fs::write(&file, "fn broken( {").unwrap();
-        update_mirror(&mirror, &workspace, &before).unwrap();
+        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
         assert_eq!(read("a/b/gone.rs"), None);
         assert_eq!(read("a/b/new.rs").unwrap(), "new");
         assert!(mirror.join("a/b/lib.rs").is_symlink());
 
         // The sources are never written to.
         std::fs::write(&file, OLD).unwrap();
-        update_mirror(&mirror, &workspace, &before).unwrap();
+        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
         assert!(!mirror.join("a/b/lib.rs").is_symlink());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OLD);
+
+        // A file that is edited later takes the place of its link, and the one before gets its link back.
+        let other = workspace.join("a/other/x.rs");
+        let later = HashMap::from([(other.clone(), OLD.to_string())]);
+        std::fs::write(&other, OLD).unwrap();
+        update_mirror(&mirror, &workspace, &later, &mut mirrored).unwrap();
+        assert!(!mirror.join("a/other").is_symlink() && !mirror.join("a/other/x.rs").is_symlink());
+        assert!(mirror.join("a/b").is_symlink());
+        assert_eq!(read("a/b/lib.rs").unwrap(), OLD);
+        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
+        assert!(mirror.join("a/other").is_symlink());
+        assert!(!mirror.join("a/b").is_symlink() && !mirror.join("a/b/lib.rs").is_symlink());
     }
 }

@@ -5,7 +5,7 @@
 //! symbols) is kept here, for as long as the fat build it belongs to.
 
 use super::statics;
-use super::{Additions, HeldFiles, HotpatchModuleCache, NearCrates};
+use super::{Additions, HeldFiles, HotpatchModuleCache, Mirrored, NearCrates};
 use crate::BuildArtifacts;
 use anyhow::{Context, Result};
 use object::{Object, ObjectSymbol};
@@ -71,6 +71,9 @@ pub struct PatchSession {
 
     /// What compiles load, where they find it faster.
     pub(crate) near: Option<NearCrates>,
+
+    /// The folders of the sources' mirror as they were last brought up to date.
+    pub(crate) mirrored: Mirrored,
 
     /// What compiles and links read, held in memory.
     pub(crate) held: HeldFiles,
