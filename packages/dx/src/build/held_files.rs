@@ -8,17 +8,27 @@ use rayon::prelude::*;
 use std::{
     collections::HashMap,
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 /// What is held at most, so that the machine keeps room for everything else.
 const LIMIT: u64 = 3 << 30;
 
+/// How often programs are read. Memory runs out within seconds where a machine is short of it.
+const AGAIN: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 pub(crate) struct HeldFiles {
     /// The files of each name something was held under, and their size.
     held: HashMap<String, (Vec<Mmap>, u64)>,
+    /// The programs are read until this is dropped.
+    reading: Option<Arc<()>>,
 }
 
 impl HeldFiles {
@@ -57,9 +67,39 @@ impl HeldFiles {
         self.held.insert(name.to_string(), (maps, size));
     }
 
+    /// Reads programs and their libraries again and again, instead of those before. macOS on an M4 stops a program with
+    /// "Invalid Page" while its file is locked in memory, but one that was just read stays there too.
+    pub(crate) fn keep_reading(&mut self, programs: Vec<PathBuf>) {
+        let reading = Arc::new(());
+        let until = Arc::downgrade(&reading);
+        self.reading = Some(reading);
+        read_all(&programs);
+        std::thread::spawn(move || {
+            while until.strong_count() > 0 {
+                std::thread::sleep(AGAIN);
+                read_all(&programs);
+            }
+        });
+    }
+
     fn size(&self) -> u64 {
         self.held.values().map(|(_, size)| size).sum()
     }
+}
+
+fn read_all(files: &[PathBuf]) {
+    let mut into = vec![0; 1 << 20];
+    for file in files {
+        if let Ok(mut file) = File::open(file) {
+            while file.read(&mut into).is_ok_and(|read| read > 0) {}
+        }
+    }
+}
+
+/// Whether the Mac's loader maps the file, and so checks its signature.
+pub(crate) fn is_program(file: &Path) -> bool {
+    file.extension()
+        .is_none_or(|it| it == "dylib" || it == "exe" || it == "dll")
 }
 
 #[cfg(unix)]

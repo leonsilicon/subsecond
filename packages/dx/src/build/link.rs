@@ -425,12 +425,13 @@ impl BuildRequest {
             .output()
             .await?;
 
-        if !res.stderr.is_empty() {
+        if !res.stderr.is_empty() || !res.status.success() {
             let errs = String::from_utf8_lossy(&res.stderr);
             if !self.patch_exe(artifacts.time_start).exists() || !res.status.success() {
                 tracing::error!(
                     telemetry = %serde_json::json!({ "event": "hotpatch_linker_failed" }),
-                    "Failed to generate patch: {}",
+                    "Failed to generate patch, {}: {}",
+                    res.status,
                     errs.trim()
                 );
             } else {
@@ -712,9 +713,18 @@ impl BuildRequest {
                 Ok(near) => session.near = Some(near),
                 Err(err) => tracing::debug!("The crates stay where cargo put them: {err:#}"),
             }
-            tokio::task::block_in_place(|| self.hold_what_patches_read(&mut session, args_of_rustc))?;
+            self.hold_what_patches_read(&mut session, args_of_rustc)
+                .await?;
         }
         if !session.sides.contains(name) {
+            // As if one of its files was edited, which prepares the folders that rustc finds the sources in.
+            if session.before.is_empty()
+                && let Some(entry) = args.args.iter().skip(1).find(|it| it.ends_with(".rs"))
+                && let entry = args.cwd.join(entry)
+                && let Ok(text) = std::fs::read_to_string(&entry)
+            {
+                self.mirror_sources(&HashMap::from([(entry, text)]))?;
+            }
             let (near, side) = (session.near.as_ref(), self.side_dir(name));
             self.compile_dep_crate(ctx, name, args, &side, &[], near, || {})
                 .await?;
@@ -723,23 +733,38 @@ impl BuildRequest {
     }
 
     /// The compiler, the linker and the crates stay in memory until the session ends.
-    fn hold_what_patches_read(
+    async fn hold_what_patches_read(
         &self,
         session: &mut super::PatchSession,
         rustc_args: &RustcArgs,
     ) -> Result<()> {
-        let mut tools = vec![PathBuf::from(&rustc_args.args[0])];
         let sysroot = &self.workspace.sysroot;
-        tools.extend(super::files_in(&sysroot.join("lib"), 0));
-        let std = sysroot.join("lib/rustlib").join(self.triple.to_string());
-        tools.extend(super::files_in(&std.join("lib"), 0));
-        tools.extend(super::files_in(&super::statics::llvm_tools(sysroot), 0));
         let (linker, _) = without_ndk_script(self.select_linker()?);
-        tools.push(linker.with_file_name("ld.lld"));
-        tools.push(linker);
-        session.held.hold("tools", &tools);
-        if let Some(near) = &session.near {
-            session.held.hold("crates", &near.files());
+        let llvm = super::statics::llvm_tools(sysroot);
+        let mut tools = ["llvm-dis", "llc", "llvm-ar"].map(|it| llvm.join(it)).to_vec();
+        tools.extend([
+            PathBuf::from(&rustc_args.args[0]),
+            linker.with_file_name("ld.lld"),
+            linker,
+        ]);
+        tools.retain(|tool| tool.exists());
+
+        let std = sysroot.join("lib/rustlib").join(self.triple.to_string());
+        let near = session.near.as_ref().map(super::NearCrates::files);
+        let (macros, crates): (Vec<_>, Vec<_>) =
+            (near.into_iter().flatten()).partition(|file| super::is_program(file));
+        let libraries = super::files_in(&sysroot.join("lib"), 0).into_iter();
+        let libraries = libraries.filter(|it| !it.to_string_lossy().contains("_rt."));
+        let programs = tools.iter().cloned().chain(libraries).chain(macros);
+        tokio::task::block_in_place(|| {
+            session.held.keep_reading(programs.collect());
+            session.held.hold("std", &super::files_in(&std.join("lib"), 0));
+            session.held.hold("crates", &crates);
+        });
+
+        // macOS checks a program when it first runs.
+        for tool in tools {
+            let _ = Command::new(tool).arg("--version").output().await;
         }
         Ok(())
     }
@@ -756,7 +781,9 @@ impl BuildRequest {
             .stages(workspace_rustc_args, compiled)
             .and_then(|stages| stages.iter().try_for_each(|(cargos, _)| near.renew(cargos)));
         if !compiled.is_empty() {
-            session.held.hold("crates", &near.files());
+            let mut crates = near.files();
+            crates.retain(|file| !super::is_program(file));
+            session.held.hold("crates", &crates);
         }
         if let Err(err) = renewed {
             tracing::debug!("The crates are loaded from where cargo put them: {err:#}");
