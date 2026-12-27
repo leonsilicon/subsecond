@@ -165,7 +165,8 @@ git2 = { version = "0.21.0", features = ["vendored-libgit2", "vendored-openssl"]
 mimalloc = "0.1.48"
 
 [features]
-default = []
+# This fork is used with private code, so it tells nobody about its use.
+default = ["disable-telemetry"]
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 no-downloads = []
 disable-telemetry = []

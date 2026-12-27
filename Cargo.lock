@@ -13624,6 +13624,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "subsecond-client"
+version = "0.8.0-alpha.4"
+dependencies = [
+ "libc",
+ "lz4_flex",
+ "serde",
+ "serde_json",
+ "subsecond",
+ "subsecond-types",
+ "tungstenite 0.29.0",
+]
+
+[[package]]
 name = "subsecond-tls-harness"
 version = "0.1.0"
 dependencies = [

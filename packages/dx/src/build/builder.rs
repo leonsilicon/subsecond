@@ -488,7 +488,7 @@ impl AppBuilder {
         self.preparation = Some(tokio::spawn(async move {
             let started = SystemTime::now();
             match request.prepare_patches(ctx).await {
-                Ok(()) => tracing::debug!("Ready to patch after {:?}", started.elapsed()),
+                Ok(()) => tracing::info!("Ready to patch after {:?}", started.elapsed()),
                 Err(err) => tracing::warn!("Failed to prepare for patches: {err:#}"),
             }
         }));

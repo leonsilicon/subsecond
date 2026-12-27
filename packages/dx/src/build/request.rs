@@ -1241,6 +1241,11 @@ impl BuildRequest {
         // before this build is even bundled.
         ctx.status_dep_info_discovered(depinfo.files.clone());
 
+        // Its crates' files, too, so that the first edit of one can be told from what it was compiled from.
+        if matches!(ctx.mode, BuildMode::Fat) {
+            ctx.status_dep_info_discovered(self.compiled_sources(&workspace_rustc_args)?);
+        }
+
         Ok(BuildArtifacts {
             time_end,
             exe,
@@ -1315,7 +1320,8 @@ impl BuildRequest {
             .join(self.rustc_wrapper_scope_dir_name(&BuildMode::Fat)?);
 
         for dep_name in self.workspace_crate_dep_names() {
-            if !scope_dir.join(format!("{dep_name}.lib.json")).exists() {
+            let captured = |kind| scope_dir.join(format!("{dep_name}.{kind}.json")).exists();
+            if !captured("lib") && !captured("host") {
                 bust.insert(dep_name);
             }
         }
@@ -2525,7 +2531,8 @@ impl BuildRequest {
     /// Load per-crate rustc args from the wrapper directory.
     ///
     /// Each workspace crate compiled through the wrapper has its own JSON file:
-    /// - "{crate_name}.lib.json" (key: "{crate_name}.lib") for lib targets and
+    /// - "{package}.lib.json" (key: "{package}.lib") for lib targets, "{package}.host.json" for those built for
+    ///   macros and build scripts, and
     /// - "{crate_name}.bin.json" (key: "{crate_name}.bin") for bin targets.
     fn load_rustc_argset(&self) -> Result<WorkspaceRustcArgs> {
         let link_args = std::fs::read_to_string(self.link_args_file())

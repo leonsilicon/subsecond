@@ -1,0 +1,22 @@
+[package]
+name = "subsecond-client"
+version.workspace = true
+edition = "2024"
+description = "Loads the patches of `dx serve` into a program that doesn't use Dioxus."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/leonsilicon/subsecond"
+keywords = ["hotpatch", "subsecond", "hot-reload"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+subsecond = { workspace = true }
+subsecond-types = { workspace = true }
+tungstenite = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = { workspace = true }
+lz4_flex = { workspace = true }
+
+[lints]
+workspace = true

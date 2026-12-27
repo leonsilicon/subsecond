@@ -1,4 +1,7 @@
-use super::{AppBuilder, ServeUpdate, WebServer};
+use super::{
+    AppBuilder, ServeUpdate, WebServer,
+    polled_files::{PolledFiles, poll_interval},
+};
 use crate::{
     BuildArtifacts, BuildId, BuildMode, BuildTargets, BuilderUpdate, BundleFormat,
     HotpatchModuleCache, PatchScope, Reach, Result, ServeArgs, TailwindCli, TraceSrc, Workspace,
@@ -48,6 +51,8 @@ pub(crate) struct AppServer {
 
     // Related to the filesystem watcher
     pub(crate) watcher: Box<dyn notify::Watcher>,
+    /// Watches the files that builds read instead of `watcher`, if the user asked for that.
+    polled_files: Option<PolledFiles>,
     pub(crate) _watcher_tx: UnboundedSender<notify::Event>,
     pub(crate) watcher_rx: UnboundedReceiver<notify::Event>,
 
@@ -157,6 +162,14 @@ impl AppServer {
         // Spin up the file watcher
         let (watcher_tx, watcher_rx) = futures_channel::mpsc::unbounded();
         let watcher = create_notify_watcher(watcher_tx.clone(), wsl_file_poll_interval as u64);
+        let polled_files = poll_interval().map(|every| {
+            let tx = watcher_tx.clone();
+            PolledFiles::new(every, move |paths| {
+                let event = notify::Event::new(EventKind::Modify(ModifyKind::Any));
+                let event = paths.into_iter().fold(event, notify::Event::add_path);
+                _ = tx.unbounded_send(event);
+            })
+        });
 
         let ssg = args.platform_args.shared.targets.ssg;
         let target_args = CommandWithPlatformOverrides {
@@ -219,6 +232,7 @@ impl AppServer {
             devserver_bind_ip,
             proxied_port,
             watcher,
+            polled_files,
             watcher_rx,
             _watcher_tx: watcher_tx,
             interactive,
@@ -1029,6 +1043,9 @@ impl AppServer {
     ///   trigger at [`Self::handle_file_change`] picks up edits to `include_str!`/`include_bytes!`
     ///   targets etc.
     pub(crate) fn absorb_dep_info_files(&mut self, files: &[PathBuf]) {
+        if let Some(polled) = &self.polled_files {
+            polled.add(files);
+        }
         for path in files {
             let ext = path
                 .extension()
@@ -1048,11 +1065,12 @@ impl AppServer {
                 }
             }
 
-            if let Some(artifacts) = self.client.artifacts.as_mut() {
-                if !artifacts.depinfo.files.contains(path) {
-                    artifacts.depinfo.files.push(path.clone());
-                }
-            }
+        }
+
+        if let Some(artifacts) = self.client.artifacts.as_mut() {
+            let known: HashSet<_> = artifacts.depinfo.files.iter().cloned().collect();
+            let new = files.iter().filter(|it| !known.contains(*it));
+            artifacts.depinfo.files.extend(new.cloned());
         }
     }
 
@@ -1223,6 +1241,11 @@ impl AppServer {
     }
 
     fn watch_filesystem(&mut self) {
+        // Its files come from the builds (`absorb_dep_info_files`).
+        if self.polled_files.is_some() {
+            return;
+        }
+
         // macOS follows a whole tree as cheaply as a file, but starts its event stream over for each path added. With
         // the thousands of paths of a large workspace that takes long, and the stream can stay silent afterwards.
         if cfg!(target_os = "macos") && self.server.is_none() {
@@ -1579,8 +1602,10 @@ impl AppServer {
             let was = self.file_map.get(*path).map(|it| it.contents.as_str());
             let is = std::fs::read_to_string(path).unwrap_or_default();
             // Code that doesn't parse doesn't compile either, so nothing of it gets to run.
-            let (Ok(was), Ok(is)) = (syn::parse_file(was.unwrap_or_default()), syn::parse_file(&is))
-            else {
+            let (Ok(was), Ok(is)) = (
+                syn::parse_file(was.unwrap_or_default()),
+                syn::parse_file(&is),
+            ) else {
                 continue;
             };
             old.push(was);
@@ -1592,13 +1617,12 @@ impl AppServer {
                 .build
                 .workspace_dependents_closure([crate_name.to_string()].iter());
             users.insert(crate_name.to_string());
-            let folders = self.workspace_crate_folders();
             self.file_map.iter().any(|(path, file)| {
                 let code = file.most_recent.as_ref().unwrap_or(&file.contents);
                 code.contains(name)
-                    && path
-                        .ancestors()
-                        .find_map(|it| folders.get(it))
+                    && self
+                        .workspace
+                        .crate_of(path)
                         .is_some_and(|owner| users.contains(owner))
                     && crate::sizes_an_array(code, name)
             })
@@ -1625,13 +1649,12 @@ impl AppServer {
             .client
             .build
             .workspace_dependents_closure([crate_name.to_string()].iter());
-        let folders = self.workspace_crate_folders();
         let mut others = vec![];
         for (path, file) in &self.file_map {
             if paths.contains(&path) || path.extension().is_none_or(|it| it != "rs") {
                 continue;
             }
-            let Some(owner) = path.ancestors().find_map(|it| folders.get(it)) else {
+            let Some(owner) = self.workspace.crate_of(path) else {
                 continue;
             };
             if owner == crate_name {
@@ -1656,23 +1679,7 @@ impl AppServer {
     ///
     /// Finds the workspace member whose crate directory is the longest prefix of the file path.
     fn file_to_workspace_crate(&self, file: &Path) -> Option<String> {
-        let folders = self.workspace_crate_folders();
-        file.ancestors().find_map(|it| folders.get(it)).cloned()
-    }
-
-    /// The folder of each workspace crate. A file belongs to the nearest one above it.
-    fn workspace_crate_folders(&self) -> HashMap<&Path, String> {
-        self.workspace
-            .krates
-            .workspace_members()
-            .filter_map(|member| match member {
-                krates::Node::Krate { krate, .. } => Some((
-                    krate.manifest_path.parent()?.as_std_path(),
-                    krate.name.replace('-', "_"),
-                )),
-                _ => None,
-            })
-            .collect()
+        self.workspace.crate_of(file).cloned()
     }
 
     /// Check if this is a fullstack build. This means that there is an additional build with the `server` platform.

@@ -468,7 +468,14 @@ impl BuildRequest {
         }
         let args_dir = dunce::canonicalize(self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?)?;
         let mirror = args_dir.join("mirror");
-        super::update_mirror(&mirror, &self.workspace.workspace_root(), before, mirrored)?;
+        // rustc reaches a module in another folder than its crate's from there (`crate/../module.rs`), and out of a link
+        // that leads into the workspace.
+        let entries: BTreeSet<&Path> = before
+            .keys()
+            .filter_map(|file| self.workspace.entry_folder_of(self.workspace.crate_of(file)?))
+            .collect();
+        let workspace = self.workspace.workspace_root();
+        super::update_mirror(&mirror, &workspace, before, &entries, mirrored)?;
         crate::point_link(&crate::sources_link(&args_dir), &mirror)?;
         Ok(())
     }
@@ -1922,7 +1929,10 @@ impl BuildRequest {
     /// rlib filename. This is important because multiple rlibs for the same crate can coexist
     /// in the deps directory (e.g., from different dx builds that produce different `-C metadata`),
     /// and globbing would return an arbitrary one.
-    fn find_rlib_for_crate(&self, crate_name: &str, rustc_args: &RustcArgs) -> Result<PathBuf> {
+    fn find_rlib_for_crate(&self, package: &str, rustc_args: &RustcArgs) -> Result<PathBuf> {
+        // What rustc calls it, which can differ from the package.
+        let crate_name = crate::rustcwrapper::crate_name(&rustc_args.args).unwrap_or(package);
+
         // Extract --out-dir from the captured args
         let out_dir = rustc_args
             .args
@@ -2209,6 +2219,27 @@ fn real_sources(mut info: RustcDepInfo, link: &Path, cwd: &Path) -> Vec<PathBuf>
         }
     }
     info.canonicalize(cwd.to_path_buf()).files
+}
+
+impl BuildRequest {
+    /// The files of all the workspace's crates that the app was compiled from.
+    pub(crate) fn compiled_sources(&self, args: &WorkspaceRustcArgs) -> Result<Vec<PathBuf>> {
+        let link = crate::sources_link(&dunce::canonicalize(
+            self.rustc_wrapper_args_scope_dir(&BuildMode::Fat)?,
+        )?);
+        let crates = args.rustc_args.iter();
+        let files = crates
+            .filter(|(name, _)| !name.ends_with(".host"))
+            .filter_map(|(_, args)| {
+                let path = dep_info_path_for_rustc_args(&args.args)?;
+                Some(real_sources(
+                    RustcDepInfo::from_file(&path).ok()?,
+                    &link,
+                    &args.cwd,
+                ))
+            });
+        Ok(files.flatten().unique().collect())
+    }
 }
 
 /// Whether rustc compiles the crate incrementally. When it doesn't, an optimised crate's metadata also carries facts

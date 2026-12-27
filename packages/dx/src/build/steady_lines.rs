@@ -22,11 +22,12 @@ use std::{
 pub(crate) type Mirrored = HashMap<PathBuf, (SystemTime, Vec<PathBuf>)>;
 
 /// Bring the mirror of `workspace` in `mirror` up to date. `before` has the files edited since the full build, with their
-/// text back then.
+/// text back then, and `entries` the folders their crates start in, which may be others.
 pub(crate) fn update_mirror(
     mirror: &Path,
     workspace: &Path,
     before: &HashMap<PathBuf, String>,
+    entries: &BTreeSet<&Path>,
     mirrored: &mut Mirrored,
 ) -> Result<()> {
     let edited: HashMap<&Path, &String> = before
@@ -37,12 +38,21 @@ pub(crate) fn update_mirror(
     let folders: BTreeSet<&Path> = edited
         .keys()
         .flat_map(|path| path.ancestors().skip(1))
+        .chain(
+            entries
+                .iter()
+                .filter_map(|it| it.strip_prefix(workspace).ok())
+                .flat_map(Path::ancestors),
+        )
         .collect();
 
     for folder in &folders {
         let copy = mirror.join(folder);
         // Reading every folder above an edited file takes a second where the disk is busy.
-        let changed = workspace.join(folder).metadata().and_then(|it| it.modified());
+        let changed = workspace
+            .join(folder)
+            .metadata()
+            .and_then(|it| it.modified());
         let own = folders.iter().chain(edited.keys());
         let mut own: Vec<_> = own
             .filter(|it| it.parent() == Some(folder))
@@ -322,9 +332,10 @@ mod tests {
         std::fs::write(&file, format!("{OLD}fn more() {{}}\n")).unwrap();
         let before = HashMap::from([(file.clone(), OLD.to_string())]);
         let mut mirrored = Mirrored::default();
+        let none = BTreeSet::new();
         let read = |path: &str| std::fs::read_to_string(mirror.join(path)).ok();
 
-        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
+        update_mirror(&mirror, &workspace, &before, &none, &mut mirrored).unwrap();
         assert_eq!(read("a/other/x.rs").unwrap(), "x");
         assert_eq!(read("a/b/gone.rs").unwrap(), "gone");
         assert_eq!(
@@ -336,14 +347,14 @@ mod tests {
         std::fs::remove_file(workspace.join("a/b/gone.rs")).unwrap();
         std::fs::write(workspace.join("a/b/new.rs"), "new").unwrap();
         std::fs::write(&file, "fn broken( {").unwrap();
-        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
+        update_mirror(&mirror, &workspace, &before, &none, &mut mirrored).unwrap();
         assert_eq!(read("a/b/gone.rs"), None);
         assert_eq!(read("a/b/new.rs").unwrap(), "new");
         assert!(mirror.join("a/b/lib.rs").is_symlink());
 
         // The sources are never written to.
         std::fs::write(&file, OLD).unwrap();
-        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
+        update_mirror(&mirror, &workspace, &before, &none, &mut mirrored).unwrap();
         assert!(!mirror.join("a/b/lib.rs").is_symlink());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), OLD);
 
@@ -351,12 +362,43 @@ mod tests {
         let other = workspace.join("a/other/x.rs");
         let later = HashMap::from([(other.clone(), OLD.to_string())]);
         std::fs::write(&other, OLD).unwrap();
-        update_mirror(&mirror, &workspace, &later, &mut mirrored).unwrap();
+        update_mirror(&mirror, &workspace, &later, &none, &mut mirrored).unwrap();
         assert!(!mirror.join("a/other").is_symlink() && !mirror.join("a/other/x.rs").is_symlink());
         assert!(mirror.join("a/b").is_symlink());
         assert_eq!(read("a/b/lib.rs").unwrap(), OLD);
-        update_mirror(&mirror, &workspace, &before, &mut mirrored).unwrap();
+        update_mirror(&mirror, &workspace, &before, &none, &mut mirrored).unwrap();
         assert!(mirror.join("a/other").is_symlink());
         assert!(!mirror.join("a/b").is_symlink() && !mirror.join("a/b/lib.rs").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_outside_its_crates_folder_is_read_from_the_mirror() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, mirror) = (tmp.path().join("ws"), tmp.path().join("mirror"));
+        let (file, entry) = (workspace.join("dev/a/part.rs"), workspace.join("-crates/a"));
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            entry.join("-lib.rs"),
+            "#[path = \"../../dev/a/part.rs\"]\nmod part;",
+        )
+        .unwrap();
+        std::fs::write(&file, format!("{OLD}fn more() {{}}\n")).unwrap();
+        let before = HashMap::from([(file, OLD.to_string())]);
+        let entries = BTreeSet::from([entry.as_path()]);
+        update_mirror(
+            &mirror,
+            &workspace,
+            &before,
+            &entries,
+            &mut Mirrored::default(),
+        )
+        .unwrap();
+        assert!(mirror.join("-crates/a/-lib.rs").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("-crates/a/../../dev/a/part.rs")).unwrap(),
+            OLD.replace("fn last() {}", "fn last() {} fn more() {}")
+        );
     }
 }

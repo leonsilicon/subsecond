@@ -28,6 +28,44 @@ pub struct Workspace {
     pub(crate) android_tools: Option<Arc<AndroidTools>>,
     /// Each workspace crate's dependents in the workspace, once something asked (`BuildRequest::workspace_dependents_of`).
     pub(crate) dependents: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>>,
+    /// The workspace's crates by the folders that hold their sources, once something asked (`Workspace::crate_folders`).
+    folders: std::sync::OnceLock<std::collections::HashMap<PathBuf, String>>,
+}
+
+/// The files a package's libraries start at.
+fn libraries(krate: &krates::cm::Package) -> impl Iterator<Item = &Path> {
+    let targets = krate.targets.iter();
+    targets
+        .filter(|it| !it.is_bin() && !it.is_test() && !it.is_example() && !it.is_bench())
+        .filter(|it| !it.is_custom_build())
+        .map(|it| it.src_path.as_std_path())
+}
+
+/// The files outside a crate's own folder that its entry file takes modules from.
+fn modules_elsewhere(entry: &Path) -> Vec<PathBuf> {
+    let (Some(folder), Ok(code)) = (entry.parent(), std::fs::read_to_string(entry)) else {
+        return vec![];
+    };
+    let Ok(code) = syn::parse_file(&code) else {
+        return vec![];
+    };
+    let paths = code.items.iter().filter_map(|item| {
+        let syn::Item::Mod(module) = item else {
+            return None;
+        };
+        module.attrs.iter().find_map(|it| match &it.meta {
+            syn::Meta::NameValue(it) if it.path.is_ident("path") => match &it.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(path),
+                    ..
+                }) => dunce::canonicalize(folder.join(path.value())).ok(),
+                _ => None,
+            },
+            _ => None,
+        })
+    });
+    let own = dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    paths.filter(|it| !it.starts_with(&own)).collect()
 }
 
 /// Cargo's build dir from `cargo metadata`, falling back to the target dir for cargo versions
@@ -152,6 +190,7 @@ impl Workspace {
             cargo_toml,
             android_tools,
             dependents: Default::default(),
+            folders: Default::default(),
         });
 
         tracing::debug!(
@@ -560,6 +599,50 @@ impl Workspace {
             "*.lock",
             "*.log",
         ]
+    }
+
+    /// The folders of each workspace crate, named with underscores: the one with its manifest, and those its library takes
+    /// a module from by `#[path]`. A file belongs to the nearest one above it.
+    pub(crate) fn crate_folders(&self) -> &std::collections::HashMap<PathBuf, String> {
+        self.folders.get_or_init(|| {
+            let members = || {
+                self.krates.workspace_members().filter_map(|it| match it {
+                    krates::Node::Krate { krate, .. } => Some(krate),
+                    _ => None,
+                })
+            };
+            let name = |krate: &krates::cm::Package| krate.name.replace('-', "_");
+            let mut folders: std::collections::HashMap<PathBuf, String> = members()
+                .filter_map(|it| Some((it.manifest_path.parent()?.into(), name(it))))
+                .collect();
+            for krate in members() {
+                for entry in libraries(krate) {
+                    for module in modules_elsewhere(entry) {
+                        let folder = module.parent().map(Path::to_path_buf);
+                        folders
+                            .entry(folder.unwrap_or_default())
+                            .or_insert_with(|| name(krate));
+                    }
+                }
+            }
+            folders
+        })
+    }
+
+    /// The workspace crate a source file belongs to, named with underscores.
+    pub(crate) fn crate_of(&self, file: &Path) -> Option<&String> {
+        let folders = self.crate_folders();
+        file.ancestors().find_map(|it| folders.get(it))
+    }
+
+    /// The folder of the file that a workspace crate's library starts at.
+    pub(crate) fn entry_folder_of(&self, crate_name: &str) -> Option<&Path> {
+        self.krates.workspace_members().find_map(|it| match it {
+            krates::Node::Krate { krate, .. } if krate.name.replace('-', "_") == crate_name => {
+                libraries(krate).next()?.parent()
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn workspace_root(&self) -> PathBuf {

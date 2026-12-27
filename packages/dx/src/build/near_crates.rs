@@ -7,6 +7,7 @@
 //! can't be linked to, so its crates are copied once.
 
 use crate::RustcArgs;
+use crate::rustcwrapper::{INCREMENTAL, crate_name};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::{
@@ -89,7 +90,8 @@ impl NearCrates {
         if !self.apart {
             return None;
         }
-        let kept = self.folder.join("incremental");
+        // The folder in cargo's that is this package's own.
+        let kept = self.folder.join("incremental").join(cargos.file_name()?);
         for from in own_incremental(name, cargos) {
             let to = kept.join(from.file_name()?);
             if !to.exists() {
@@ -135,13 +137,6 @@ impl NearCrates {
         out.extend(["-L".into(), format!("dependency={}", self.folder.display())]);
         out
     }
-}
-
-const INCREMENTAL: &str = "incremental=";
-
-fn crate_name(args: &[String]) -> Option<&str> {
-    let flag = args.iter().position(|arg| arg == "--crate-name")?;
-    args.get(flag + 1).map(String::as_str)
 }
 
 /// The folders that rustc keeps for a crate, one for each way it is compiled.
@@ -295,7 +290,7 @@ mod tests {
         assert_eq!(std::fs::read(near.join("liba-1.rmeta")).unwrap(), b"newer");
 
         // On another disk, what a compile reuses is copied once, for that crate alone.
-        let cargos = root.join("incremental");
+        let cargos = root.join("incremental/part_a");
         write(&cargos.join("a-1x/s-1/dep-graph.bin"), "graph");
         write(&cargos.join("a_b-2x/s-1/dep-graph.bin"), "other");
         let args = strings(&[
@@ -308,7 +303,7 @@ mod tests {
             apart: true,
             ..crates
         };
-        let kept = near.join("incremental");
+        let kept = near.join("incremental/part_a");
         let expected = format!("-Cincremental={}", kept.display());
         assert_eq!(apart.redirect(args.clone())[2], expected);
         let captured = RustcArgs {

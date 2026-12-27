@@ -43,7 +43,7 @@ pub struct RustcArgs {
 /// The environment variable indicating where the args directory is located.
 ///
 /// When `dx-rustc` runs, it writes each workspace crate's arguments to a
-/// separate file in this directory: `{dir}/{crate_name}.json`.
+/// separate file in this directory: `{dir}/{package}.lib.json`, or `{dir}/{crate_name}.bin.json`.
 pub const DX_RUSTC_WRAPPER_ENV_VAR: &str = "DX_RUSTC";
 
 /// Flags, one per line, that the wrapper adds to every workspace crate built for the app itself.
@@ -72,11 +72,16 @@ pub fn run_rustc() -> ExitCode {
     // Cargo invokes a workspace wrapper like: `wrapper-name rustc [args...]`
     // We skip our own executable name (`wrapper-name`) to get the args passed to us.
     let mut captured_args = args().skip(1).collect::<Vec<_>>();
-    let mut steady_dir = None;
+    let (mut steady_dir, mut built_for_host) = (None, false);
     if let Ok(flags) = std::env::var(DX_RUSTC_FLAGS_ENV_VAR) {
         if is_app_crate(&captured_args) {
             captured_args.extend(flags.lines().map(String::from));
-            steady_dir = steady_output(&args_dir, &captured_args);
+            if let Some(package) = package_of(&captured_args) {
+                own_incremental_dir(&mut captured_args, &package);
+                steady_dir = steady_output(&args_dir, &package, &captured_args);
+            }
+        } else {
+            built_for_host = true;
         }
     }
 
@@ -89,7 +94,7 @@ pub fn run_rustc() -> ExitCode {
     // Always persist the captured rustc invocation, even for link steps.
     // The tip crate's bin target is typically only observed during the final link invocation,
     // so returning early before writing would lose the exact args/envs we need for fat-link replay.
-    write_rustc_args(&args_dir, &rustc_args);
+    write_rustc_args(&args_dir, &rustc_args, built_for_host);
 
     // If we are being asked to link, delegate to the linker action after capturing.
     if has_linking_args() {
@@ -111,14 +116,57 @@ pub fn run_rustc() -> ExitCode {
     std::process::exit(status.code().unwrap_or(1)); // Exit with 1 if process was killed by signal
 }
 
+/// The package a compile belongs to, with underscores: what tells the crates of a workspace apart. Several may give
+/// their library one name, and a build script may have changed what `CARGO_PKG_NAME` says.
+fn package_of(args: &[String]) -> Option<String> {
+    let entry = std::path::absolute(entry_file(args)?).ok()?;
+    let manifest = entry
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.join("Cargo.toml"))
+        .find(|it| it.exists())?;
+    let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
+    let name = manifest.get("package")?.get("name")?.as_str()?;
+    Some(name.replace('-', "_"))
+}
+
+/// The file rustc starts reading a crate at.
+pub fn entry_file(args: &[String]) -> Option<&String> {
+    args.iter().skip(1).find(|arg| is_entry_file(arg))
+}
+
+fn is_entry_file(arg: &str) -> bool {
+    arg.ends_with(".rs") && !arg.starts_with('-')
+}
+
+pub fn crate_name(args: &[String]) -> Option<&str> {
+    let flag = args.iter().position(|arg| arg == "--crate-name")?;
+    args.get(flag + 1).map(String::as_str)
+}
+
+pub const INCREMENTAL: &str = "incremental=";
+
+/// Has rustc keep what it reuses in a folder for this package. It names what it keeps after the crate, so otherwise
+/// nothing tells which of the crates with one name it belongs to.
+fn own_incremental_dir(args: &mut [String], package: &str) {
+    for arg in args {
+        let flag = arg.strip_prefix("-C").unwrap_or(arg);
+        if let Some(dir) = flag.strip_prefix(INCREMENTAL) {
+            let own = Path::new(dir).join(package).display().to_string();
+            let at = arg.len() - dir.len();
+            arg.replace_range(at.., &own);
+        }
+    }
+}
+
 /// The arguments of a library's compile with its output folder named through its steady link.
-fn steady_output(args_dir: &Path, args: &[String]) -> Option<Vec<String>> {
+fn steady_output(args_dir: &Path, package: &str, args: &[String]) -> Option<Vec<String>> {
     let after = |flag: &str| args.iter().position(|arg| arg == flag).map(|at| at + 1);
     if args.get(after("--crate-type")?)? != "lib" {
         return None;
     }
-    let (name, out_dir) = (args.get(after("--crate-name")?)?, after("--out-dir")?);
-    let link = steady_out_dir(args_dir, name, Path::new(args.get(out_dir)?)).ok()?;
+    let out_dir = after("--out-dir")?;
+    let link = steady_out_dir(args_dir, package, Path::new(args.get(out_dir)?)).ok()?;
     let mut args = args.to_vec();
     args[out_dir] = link.display().to_string();
     steady_entry(&sources_link(args_dir), &mut args);
@@ -132,10 +180,7 @@ pub fn sources_link(args_dir: &Path) -> PathBuf {
 
 /// Names a crate's entry file through the sources link. Tells whether it could.
 pub fn steady_entry(link: &Path, args: &mut [String]) -> bool {
-    let entry = args
-        .iter_mut()
-        .skip(1)
-        .find(|arg| arg.ends_with(".rs") && !arg.starts_with('-'));
+    let entry = args.iter_mut().skip(1).find(|arg| is_entry_file(arg));
     let Some(entry) = entry.filter(|it| Path::new(it.as_str()).is_relative()) else {
         return false;
     };
@@ -151,22 +196,18 @@ pub fn steady_entry(link: &Path, args: &mut [String]) -> bool {
 ///
 /// rustc reuses no compiled unit when the *name* of its output folder changes. Going through one link lets a patch
 /// put its outputs elsewhere and still reuse everything cargo's build compiled.
-pub fn steady_out_dir(
-    args_dir: &Path,
-    crate_name: &str,
-    out_dir: &Path,
-) -> std::io::Result<PathBuf> {
+pub fn steady_out_dir(args_dir: &Path, package: &str, out_dir: &Path) -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     {
         let links = args_dir.join("out");
         std::fs::create_dir_all(&links)?;
-        let link = links.join(crate_name);
+        let link = links.join(package);
         point_link(&link, out_dir)?;
         Ok(link)
     }
     #[cfg(not(unix))]
     {
-        let _ = (args_dir, crate_name);
+        let _ = (args_dir, package);
         Ok(out_dir.to_path_buf())
     }
 }
@@ -195,8 +236,8 @@ pub fn point_link(link: &Path, target: &Path) -> std::io::Result<()> {
 /// Whether cargo is compiling a crate for the app's target: not probing rustc, and not building a macro or build
 /// script, which get no `--target`.
 fn is_app_crate(args: &[String]) -> bool {
-    let name = args.iter().skip_while(|arg| *arg != "--crate-name").nth(1);
-    name.is_some_and(|name| name != "___") && args.iter().any(|arg| arg.starts_with("--target"))
+    crate_name(args).is_some_and(|name| name != "___")
+        && args.iter().any(|arg| arg.starts_with("--target"))
 }
 
 /// The rustc command for the arguments cargo hands a workspace wrapper.
@@ -213,16 +254,10 @@ fn rustc_command(captured_args: &[String]) -> std::process::Command {
     cmd
 }
 
-fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs) {
+fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs, built_for_host: bool) {
     // Extract the crate name from the args to use as the filename.
     // Skip non-sensical args when a build is completely fresh (rustc is invoked with --crate-name ___)
-    let crate_name = rustc_args
-        .args
-        .iter()
-        .skip_while(|arg| *arg != "--crate-name")
-        .nth(1);
-
-    if let Some(crate_name) = crate_name {
+    if let Some(crate_name) = crate_name(&rustc_args.args) {
         if crate_name != "___" {
             std::fs::create_dir_all(args_dir)
                 .expect("Failed to create args directory for rustc wrapper");
@@ -237,17 +272,23 @@ fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs) {
             let serialized_args =
                 serde_json::to_string(rustc_args).expect("Failed to serialize rustc args");
 
-            // Write args with an explicit target suffix: {crate_name}.lib.json or
+            // Write args with an explicit target suffix: {package}.lib.json or
             // {crate_name}.bin.json. This avoids the ambiguity of a bare {crate_name}.json
             // and ensures lib+bin crates don't overwrite each other.
-            let suffix = match crate_type {
-                Some("lib" | "rlib") => "lib",
-                Some("bin") => "bin",
-                _ => "bin", // proc-macro, cdylib, etc. — treat as bin
+            //
+            // A library is found by its package, as everything that asks for one knows it. A package that macros or
+            // build scripts use too is compiled a second time for them, which a patch never needs.
+            let is_lib = matches!(crate_type, Some("lib" | "rlib"));
+            let package = is_lib.then(|| package_of(&rustc_args.args)).flatten();
+            let name = package.as_deref().unwrap_or(crate_name);
+            let suffix = match is_lib {
+                true if built_for_host => "host",
+                true => "lib",
+                false => "bin", // bin, proc-macro, cdylib, etc.
             };
 
             std::fs::write(
-                args_dir.join(format!("{crate_name}.{suffix}.json")),
+                args_dir.join(format!("{name}.{suffix}.json")),
                 &serialized_args,
             )
             .expect("Failed to write rustc args to file");
@@ -306,6 +347,46 @@ mod tests {
             cmd.get_args().collect::<Vec<_>>(),
             ["--crate-name", "app", "src/main.rs"]
         );
+    }
+
+    #[test]
+    fn crates_with_one_name_are_told_apart_by_their_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args_dir = tmp.path().join("args");
+        for package in ["part-a", "part-b"] {
+            let folder = tmp.path().join("-crates").join(package);
+            std::fs::create_dir_all(&folder).unwrap();
+            let manifest = format!("[package]\nname = \"{package}\"\n\n[lib]\nname = \"app\"\n");
+            std::fs::write(folder.join("Cargo.toml"), manifest).unwrap();
+            let entry = folder.join("-lib.rs");
+            std::fs::write(&entry, "").unwrap();
+            let mut args = [
+                "rustc",
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "lib",
+                &entry.display().to_string(),
+                "-C",
+                "incremental=/t/incremental",
+                "-Cincremental=/t/incremental",
+            ]
+            .map(String::from)
+            .to_vec();
+            let name = package_of(&args).unwrap();
+            assert_eq!(name, package.replace('-', "_"));
+            own_incremental_dir(&mut args, &name);
+            assert_eq!(args[7], format!("incremental=/t/incremental/{name}"));
+            assert_eq!(args[8], format!("-Cincremental=/t/incremental/{name}"));
+            let captured = RustcArgs {
+                args,
+                ..Default::default()
+            };
+            write_rustc_args(&args_dir, &captured, false);
+            write_rustc_args(&args_dir, &captured, true);
+            assert!(args_dir.join(format!("{name}.lib.json")).exists());
+            assert!(args_dir.join(format!("{name}.host.json")).exists());
+        }
     }
 
     #[test]

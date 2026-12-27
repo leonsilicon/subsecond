@@ -95,6 +95,7 @@ members = [
     # subsecond
     "packages/subsecond/subsecond",
     "packages/subsecond/subsecond-types",
+    "packages/subsecond/subsecond-client",
     "packages/subsecond/subsecond-tests/cross-tls-crate",
     "packages/subsecond/subsecond-tests/cross-tls-crate-dylib",
     "packages/subsecond/subsecond-tests/cross-tls-test",
