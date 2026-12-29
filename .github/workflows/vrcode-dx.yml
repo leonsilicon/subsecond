@@ -1,0 +1,45 @@
+# Builds this fork's `dx` for Macs and publishes it, so that nobody has to compile it.
+# It runs only for a tag that somebody pushes: git tag v2026.12.29 && git push origin v2026.12.29
+name: VRCode's dx
+
+on:
+  push:
+    tags: ["v20*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  dx:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      ARCHIVE: dx-aarch64-apple-darwin.tar.gz
+      # Release's own settings are for shipping dx to everybody: they take minutes to link.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
+      - run: cargo build --locked --release -p dioxus-cli --bin dx
+      - name: Pack
+        run: |
+          strip -x target/release/dx
+          codesign --force --sign - target/release/dx
+          target/release/dx --version
+          tar -czf "$ARCHIVE" -C target/release dx
+          shasum -a 256 "$ARCHIVE" | tee "$ARCHIVE.sha256"
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "dx $GITHUB_REF_NAME" --notes "\`dx\` of the branch \`vrcode\` for Apple silicon."
