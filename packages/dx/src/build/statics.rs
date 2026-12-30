@@ -35,6 +35,16 @@ pub(crate) fn adopt(
     if !statics.concerns(object)? {
         return Ok(false);
     }
+    // What a compiler cache restored has it in the object. A file would be from an earlier build.
+    let embedded =
+        embedded_bitcode(object)?.map(|bytes| (out.with_extension("embedded.bc"), bytes));
+    let bitcode = match &embedded {
+        Some((path, bytes)) => {
+            std::fs::write(path, bytes)?;
+            path
+        }
+        None => bitcode,
+    };
     if !bitcode.exists() {
         bail!(
             "No bitcode at {} to keep its statics with",
@@ -46,6 +56,9 @@ pub(crate) fn adopt(
         .arg(bitcode)
         .arg("-o")
         .arg(&ir))?;
+    if embedded.is_some() {
+        let _ = std::fs::remove_file(bitcode);
+    }
     let (text, count) = statics.leave(&std::fs::read_to_string(&ir)?)?;
     if count > 0 {
         std::fs::write(&ir, text)?;
@@ -58,6 +71,21 @@ pub(crate) fn adopt(
     }
     let _ = std::fs::remove_file(&ir);
     Ok(count > 0)
+}
+
+/// The bitcode that `-Cembed-bitcode=yes` puts into an object.
+fn embedded_bitcode(object: &[u8]) -> Result<Option<Vec<u8>>> {
+    let file = object::File::parse(object)?;
+    let section = file
+        .section_by_name(".llvmbc")
+        .or_else(|| file.section_by_name("__bitcode"));
+    let Some(section) = section else {
+        return Ok(None);
+    };
+    let data = section.data()?;
+    // Only a marker when rustc was asked for no bitcode.
+    let bitcode = data.starts_with(b"BC\xC0\xDE") || data.starts_with(&[0xDE, 0xC0, 0x17, 0x0B]);
+    Ok(bitcode.then(|| data.to_vec()))
 }
 
 /// Archives `members` with LLVM's archiver, which aligns them as Apple's linker requires.

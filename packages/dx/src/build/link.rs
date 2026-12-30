@@ -1056,6 +1056,8 @@ impl BuildRequest {
             // Every compile names its units anew.
             let _ = std::fs::remove_dir_all(out_dir);
             std::fs::create_dir_all(out_dir)?;
+        } else {
+            crate::own_outputs(out_dir)?;
         }
 
         // Skip args[0] which is the rustc binary path captured by the wrapper.

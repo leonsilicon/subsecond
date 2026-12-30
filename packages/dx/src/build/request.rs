@@ -816,10 +816,6 @@ impl BuildRequest {
                 // but older NDK versions use 4 KB, so set it explicitly.
                 "-Clink-arg=-Wl,-z,max-page-size=16384".to_string(),
                 "-Clink-arg=-Wl,-z,common-page-size=16384".to_string(),
-                format!(
-                    "-Clink-arg=-Wl,--sysroot={}",
-                    workspace.android_tools()?.sysroot().display()
-                ),
             ]);
         }
 
@@ -1728,7 +1724,7 @@ impl BuildRequest {
                 // And then set the wrapper itself as dx. This will ensure both that dx captures the
                 // rustc args and the output hashes will not conflict with non-dx tools (cargo includes
                 // the RUSTC_WORKSPACE_WRAPPER value *in the artifact hash*)
-                cmd.env("RUSTC_WORKSPACE_WRAPPER", Workspace::path_to_dx()?);
+                self.wrap_workspace_crates(&mut cmd, build_mode)?;
 
                 if matches!(build_mode, BuildMode::Fat) && self.isolates_bodies() {
                     let args_dir =
@@ -1745,6 +1741,25 @@ impl BuildRequest {
                 Ok(cmd)
             }
         }
+    }
+
+    /// Have cargo run dx around rustc for the workspace's crates, by a name that is the same everywhere.
+    #[cfg(unix)]
+    fn wrap_workspace_crates(&self, cmd: &mut Command, build_mode: &BuildMode) -> Result<()> {
+        let args_dir = dunce::canonicalize(self.rustc_wrapper_args_scope_dir(build_mode)?)?;
+        let (name, folder) = crate::wrapper_link(&args_dir, &Workspace::path_to_dx()?)?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        // Last, so that it hides nothing.
+        let folders = std::env::split_paths(&path).chain([folder]);
+        cmd.env("PATH", std::env::join_paths(folders)?);
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", name);
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn wrap_workspace_crates(&self, cmd: &mut Command, _: &BuildMode) -> Result<()> {
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", Workspace::path_to_dx()?);
+        Ok(())
     }
 
     /// Whether workspace crates are compiled so that a function body's edit stays in its own crate.
@@ -1866,6 +1881,13 @@ impl BuildRequest {
         // https://stackoverflow.com/questions/68481401/debugging-a-prebuilt-shared-library-in-android-studio
         if self.bundle == BundleFormat::Android {
             cargo_args.push("-Clink-arg=-Wl,--build-id=sha1".to_string());
+
+            // Only for the crate that is linked: cargo puts RUSTFLAGS into the hash of every crate, and with a path of
+            // this machine in them, no other machine could share a compiled crate.
+            if let Ok(tools) = self.workspace.android_tools() {
+                let sysroot = tools.sysroot();
+                cargo_args.push(format!("-Clink-arg=-Wl,--sysroot={}", sysroot.display()));
+            }
         }
 
         // Handle frameworks/dylibs by setting the rpath

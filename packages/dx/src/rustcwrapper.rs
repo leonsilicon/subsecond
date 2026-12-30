@@ -72,11 +72,14 @@ pub fn run_rustc() -> ExitCode {
     // Cargo invokes a workspace wrapper like: `wrapper-name rustc [args...]`
     // We skip our own executable name (`wrapper-name`) to get the args passed to us.
     let mut captured_args = args().skip(1).collect::<Vec<_>>();
+    let cache = caching_wrapper(&captured_args);
     let (mut steady_dir, mut built_for_host) = (None, false);
     if let Ok(flags) = std::env::var(DX_RUSTC_FLAGS_ENV_VAR) {
         if is_app_crate(&captured_args) {
             captured_args.extend(flags.lines().map(String::from));
-            if let Some(package) = package_of(&captured_args) {
+            if cache.is_some() {
+                embed_bitcode(&mut captured_args);
+            } else if let Some(package) = package_of(&captured_args) {
                 own_incremental_dir(&mut captured_args, &package);
                 steady_dir = steady_output(&args_dir, &package, &captured_args);
             }
@@ -105,7 +108,10 @@ pub fn run_rustc() -> ExitCode {
 
     // Run the actual rustc command.
     // We want all stdout/stderr to be inherited, so the user sees the compiler output.
-    let mut cmd = rustc_command(&steady_dir.unwrap_or(captured_args));
+    let mut cmd = match cache {
+        Some(cache) => cached_rustc_command(&cache, &args_dir, &captured_args),
+        None => rustc_command(&steady_dir.unwrap_or(captured_args)),
+    };
     cmd.envs(rustc_args.envs);
     cmd.current_dir(rustc_args.cwd);
     cmd.stdout(std::process::Stdio::inherit());
@@ -258,6 +264,96 @@ fn rustc_command(captured_args: &[String]) -> std::process::Command {
     cmd
 }
 
+/// The `RUSTC_WRAPPER` to compile a crate through, if that can cache it.
+///
+/// Cargo runs `RUSTC_WRAPPER dx rustc ...`, in which a compiler cache sees a compiler it doesn't know. So the wrapper is
+/// run once more inside of dx, around rustc itself.
+///
+/// Not for what dx links, because a cached link would never reach dx's linker, and not for incremental compiles, which
+/// no cache keeps: they go through the steady links instead.
+fn caching_wrapper(args: &[String]) -> Option<PathBuf> {
+    let wrapper = PathBuf::from(std::env::var_os("RUSTC_WRAPPER").filter(|it| !it.is_empty())?);
+    let itself = |path: &Path| {
+        let path = dunce::canonicalize(path).ok();
+        path.is_some() && path == std::env::current_exe().and_then(dunce::canonicalize).ok()
+    };
+    (is_cacheable(args) && !itself(&wrapper)).then_some(wrapper)
+}
+
+fn is_cacheable(args: &[String]) -> bool {
+    let mut types = args
+        .iter()
+        .zip(args.iter().skip(1))
+        .filter(|(flag, _)| *flag == "--crate-type")
+        .map(|(_, kind)| kind.as_str())
+        .peekable();
+    let for_host = !is_app_crate(args);
+    types.peek().is_some()
+        && types.all(|kind| matches!(kind, "lib" | "rlib") || for_host && kind == "proc-macro")
+        && !args.iter().any(|arg| {
+            arg.strip_prefix("-C")
+                .unwrap_or(arg)
+                .starts_with(INCREMENTAL)
+        })
+}
+
+/// Has rustc put the bitcode into the objects, which a cache restores with the library. It knows nothing of the files
+/// that `--emit=llvm-bc` leaves beside it.
+fn embed_bitcode(args: &mut Vec<String>) {
+    args.retain(|arg| arg != "--emit=llvm-bc");
+    args.push("-Cembed-bitcode=yes".to_string());
+}
+
+/// The arguments without paths that differ between checkouts and machines, and that change nothing in a library: the
+/// steady links, which only help incremental compiles, and the linker.
+fn cached_rustc_command(cache: &Path, args_dir: &Path, args: &[String]) -> std::process::Command {
+    let sources = format!("--remap-path-prefix={}=", sources_link(args_dir).display());
+    let links = !args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "lib" | "rlib"));
+    let mut cmd = std::process::Command::new(cache);
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        if *arg == sources || !links && arg.starts_with("-Clinker=") {
+            continue;
+        }
+        if !links && arg == "-C" && rest.peek().is_some_and(|it| it.starts_with("linker=")) {
+            rest.next();
+            continue;
+        }
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+/// Gives the outputs in a folder that can't be written files of their own. A compiler cache may have linked them to what
+/// it keeps, so that nothing changes it, and then rustc can't replace them either.
+pub fn own_outputs(out_dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(out_dir)?.flatten() {
+        let (path, metadata) = (entry.path(), entry.metadata()?);
+        if metadata.is_file() && metadata.permissions().readonly() {
+            let mut own = path.clone().into_os_string();
+            own.push(".own");
+            std::fs::write(&own, std::fs::read(&path)?)?;
+            std::fs::rename(&own, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The name that cargo knows dx by as its workspace wrapper, and the folder to find it in.
+///
+/// Cargo puts the wrapper as it is named into the hash of every workspace crate. By its path, no two machines would
+/// have a crate in common.
+#[cfg(unix)]
+pub fn wrapper_link(args_dir: &Path, dx: &Path) -> std::io::Result<(&'static str, PathBuf)> {
+    const NAME: &str = "dx-rustc";
+    let folder = args_dir.join("bin");
+    std::fs::create_dir_all(&folder)?;
+    point_link(&folder.join(NAME), dx)?;
+    Ok((NAME, folder))
+}
+
 fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs, built_for_host: bool) {
     // Extract the crate name from the args to use as the filename.
     // Skip non-sensical args when a build is completely fresh (rustc is invoked with --crate-name ___)
@@ -351,6 +447,75 @@ mod tests {
             cmd.get_args().collect::<Vec<_>>(),
             ["--crate-name", "app", "src/main.rs"]
         );
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cache_gets_libraries_but_nothing_dx_links() {
+        let cacheable = |args: &[&str]| is_cacheable(&strings(args));
+        let app = ["rustc", "--crate-name", "app", "--target", "t"];
+        let with = |more: &[&str]| cacheable(&[&app, more].concat());
+        assert!(with(&["--crate-type", "lib"]));
+        assert!(!with(&["--crate-type", "lib", "--crate-type", "cdylib"]));
+        assert!(!with(&["--crate-type", "cdylib"]));
+        assert!(!with(&["--crate-type", "bin"]));
+        assert!(!with(&["--crate-type", "lib", "-C", "incremental=/t"]));
+        assert!(!with(&["--crate-type", "lib", "-Cincremental=/t"]));
+        assert!(!with(&["--print", "cfg"]));
+        let host = ["rustc", "--crate-name", "app", "--crate-type", "proc-macro"];
+        assert!(cacheable(&host));
+    }
+
+    #[test]
+    fn a_cache_sees_no_path_of_this_checkout_that_changes_nothing() {
+        let mut args = strings(&["/bin/rustc", "--crate-type", "lib", "a/lib.rs"]);
+        args.extend(strings(&["-C", "linker=/ndk/clang", "-Clinker=/ndk/clang"]));
+        args.extend(strings(&["-C", "embed-bitcode=no", "--emit=llvm-bc"]));
+        args.push("--remap-path-prefix=/args/src=".to_string());
+        embed_bitcode(&mut args);
+        let command = cached_rustc_command(Path::new("cache"), Path::new("/args"), &args);
+        assert_eq!(command.get_program(), "cache");
+        let seen = command.get_args().collect::<Vec<_>>();
+        let compile = ["/bin/rustc", "--crate-type", "lib", "a/lib.rs"];
+        let bitcode = ["-C", "embed-bitcode=no", "-Cembed-bitcode=yes"];
+        assert_eq!(seen, [&compile[..], &bitcode].concat());
+
+        // A macro is linked, by the linker cargo names.
+        let macros = strings(&["/bin/rustc", "--crate-type", "proc-macro", "-Clinker=ld"]);
+        let command = cached_rustc_command(Path::new("cache"), Path::new("/args"), &macros);
+        assert!(command.get_args().any(|arg| arg == "-Clinker=ld"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outputs_linked_to_a_cache_become_files_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kept, out) = (tmp.path().join("kept"), tmp.path().join("out"));
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(&kept, "kept").unwrap();
+        let mut permissions = kept.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&kept, permissions).unwrap();
+        let output = out.join("libapp.rlib");
+        std::fs::hard_link(&kept, &output).unwrap();
+        own_outputs(&out).unwrap();
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "kept");
+        std::fs::write(&output, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_knows_the_wrapper_by_one_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (name, folder) = wrapper_link(tmp.path(), Path::new("/somewhere/dx")).unwrap();
+        assert_eq!(name, "dx-rustc");
+        let link = std::fs::read_link(folder.join(name)).unwrap();
+        assert_eq!(link, Path::new("/somewhere/dx"));
     }
 
     #[test]
