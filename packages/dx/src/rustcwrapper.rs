@@ -118,11 +118,15 @@ pub fn run_rustc() -> ExitCode {
 
 /// The package a compile belongs to, with underscores: what tells the crates of a workspace apart. Several may give
 /// their library one name, and a build script may have changed what `CARGO_PKG_NAME` says.
+///
+/// Cargo spells an entry file from the folder of its manifest. Of `parts/a/../empty.rs`, that is `parts/a`, and not the
+/// `parts` that `parts/a/..` is, which all of the crates with that file would share.
 fn package_of(args: &[String]) -> Option<String> {
     let entry = std::path::absolute(entry_file(args)?).ok()?;
     let manifest = entry
         .ancestors()
         .skip(1)
+        .filter(|folder| !folder.ends_with(".."))
         .map(|folder| folder.join("Cargo.toml"))
         .find(|it| it.exists())?;
     let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
@@ -386,6 +390,23 @@ mod tests {
             write_rustc_args(&args_dir, &captured, true);
             assert!(args_dir.join(format!("{name}.lib.json")).exists());
             assert!(args_dir.join(format!("{name}.host.json")).exists());
+        }
+    }
+
+    #[test]
+    fn crates_with_one_entry_file_are_told_apart_by_their_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = "[package]\nname = \"parts\"\n";
+        std::fs::write(tmp.path().join("Cargo.toml"), shared).unwrap();
+        std::fs::write(tmp.path().join("empty.rs"), "").unwrap();
+        for package in ["part-a", "part-b"] {
+            let folder = tmp.path().join(package);
+            std::fs::create_dir_all(&folder).unwrap();
+            let manifest = format!("[package]\nname = \"{package}\"\n");
+            std::fs::write(folder.join("Cargo.toml"), manifest).unwrap();
+            let entry = folder.join("../empty.rs").display().to_string();
+            let args = ["rustc".to_string(), entry];
+            assert_eq!(package_of(&args), Some(package.replace('-', "_")));
         }
     }
 

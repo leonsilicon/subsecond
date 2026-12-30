@@ -562,11 +562,10 @@ impl BuildRequest {
         let tools = self.workspace.android_tools()?;
         tokio::spawn(async move {
             let emulator = tools.emulator();
-            let avds = Command::new(&emulator)
-                .arg("-list-avds")
-                .output()
-                .await
-                .unwrap();
+            // Without the SDK's emulator there is none to boot.
+            let Ok(avds) = Command::new(&emulator).arg("-list-avds").output().await else {
+                return;
+            };
             let avds = String::from_utf8_lossy(&avds.stdout);
             let avd = avds.trim().lines().next().map(|s| s.trim().to_string());
             if let Some(avd) = avd {
